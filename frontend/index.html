@@ -1760,7 +1760,7 @@
                     <div class="model-picker" id="modelPicker">
                         <button type="button" class="model-picker-btn" id="modelPickerBtn" onclick="toggleModelPicker(event)">
                             <img class="model-picker-logo" id="modelPickerLogo" src="logos/glm.svg" alt="">
-                            <span id="modelPickerLabel">GLM 5.3</span>
+                            <span id="modelPickerLabel">GLM 5.3 Flash</span>
                             <span class="model-picker-sep">&middot;</span>
                             <span id="modelPickerLevel">Low</span>
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><polyline points="6 9 12 15 18 9"></polyline></svg>
@@ -1880,8 +1880,8 @@
              now driven by the picker above instead of being shown directly. -->
         <div id="hiddenModelInputs" style="display:none" aria-hidden="true">
             <select id="modelType">
-                <option value="fast" selected>GLM 5.3</option>
-                <option value="balanced">Kimi K3</option>
+                <option value="fast" selected>GLM 5.3 Flash</option>
+                <option value="balanced">Kimi K3.1 Pro</option>
                 <option value="reasoning">Amun-Ra</option>
             </select>
             <select id="tempSetting">
@@ -1892,15 +1892,14 @@
                 <option value="max">Max</option>
             </select>
             <select id="codeModel">
-                <option value="gemma">Gemma-4</option>
-                <option value="fast">Gemma-4</option>
-                <option value="glimmer" selected>Kimi K3</option>
-                <option value="medium">Kimi K3</option>
-                <option value="ultra">Nemotron Ultra</option>
-                <option value="strong">Nemotron Ultra</option>
-                <option value="laguna">Laguna XS 2.1</option>
-                <option value="super">Nemotron Super</option>
-                <option value="step-flash">GLM 5.3</option>
+                <option value="flash" selected>GLM 5.3 Flash</option>
+                <option value="fast">GLM 5.3 Flash</option>
+                <option value="pro">Kimi K3.1 Pro</option>
+                <option value="medium">Kimi K3.1 Pro</option>
+                <option value="super">Nemotron 3.5 Super VL</option>
+                <option value="strong">Nemotron 3.5 Super VL</option>
+                <option value="mistral">Mistral Large 4</option>
+                <option value="minimax">MiniMax M3.1 Flash</option>
             </select>
             <select id="codeWorkflowMode">
                 <option value="plan">Plan</option>
@@ -3434,19 +3433,20 @@
         // this picker only renders their current state and writes back to them.
         // Code mode uses Claude-like layout: main panel shows current model + Effort + More models flyout.
         // Logo paths point at frontend/logos/*.svg (official brand marks).
-        // "Amun-Ra" is the Chat-mode display name for the same backend model as
-        // Code mode's "Nemotron Ultra" (nvidia/nemotron-3-ultra-550b-a55b, see
-        // app.py:_resolve_chat_model_name) — so it wears the NVIDIA mark too.
+        // "Amun-Ra" is the Chat-mode display name for the Chat-mode "reasoning"
+        // model (nvidia/nemotron-3-ultra-550b-a55b, see app.py:
+        // _resolve_chat_model_name) — a separate NVIDIA model from Code mode's
+        // "Nemotron 3.5 Super VL" — so it wears the NVIDIA mark too.
         const MODEL_OPTIONS = {
             chat: [
-                { value: 'fast', name: 'GLM 5.3', desc: 'Fastest for quick answers', logo: 'logos/glm.svg' },
-                { value: 'balanced', name: 'Kimi K3', desc: 'Most efficient for everyday tasks', logo: 'logos/kimi.svg' },
+                { value: 'fast', name: 'GLM 5.3 Flash', desc: 'Fastest for quick answers', logo: 'logos/glm.svg' },
+                { value: 'balanced', name: 'Kimi K3.1 Pro', desc: 'Most efficient for everyday tasks', logo: 'logos/kimi.svg' },
                 { value: 'reasoning', name: 'Amun-Ra', desc: 'For complex requests', logo: 'logos/nvidia.svg' }
             ],
             code: [
-                { value: 'fast', name: 'Gemma', desc: 'Gemma-4 — fastest, best for quick edits', logo: 'logos/gemma.svg' },
-                { value: 'medium', name: 'Kimi K3', desc: 'Moonshot AI — balanced speed and quality', logo: 'logos/kimi.svg' },
-                { value: 'strong', name: 'Nemotron Ultra', desc: 'nvidia/nemotron-3-ultra-550b-a55b — strongest, best for hard problems', logo: 'logos/nvidia.svg' }
+                { value: 'fast', name: 'GLM 5.3 Flash', desc: 'Z.ai — fastest, best for quick edits', logo: 'logos/glm.svg' },
+                { value: 'medium', name: 'Kimi K3.1 Pro', desc: 'Moonshot AI — balanced speed and quality', logo: 'logos/kimi.svg' },
+                { value: 'strong', name: 'Nemotron 3.5 Super VL', desc: 'nvidia/nemotron-3.5-super-vl-120b-a12b — strongest, best for hard problems', logo: 'logos/nvidia.svg' }
             ],
             // Images-1.2 — routed through Puter.js's puter.ai.txt2img(), which is
             // free (no API key, no backend) via Puter's User-Pays model. FLUX.2
@@ -3459,14 +3459,14 @@
                 { value: 'black-forest-labs/flux-schnell', name: 'FLUX Schnell', desc: 'Black Forest Labs — fastest, great for drafts', logo: 'logos/flux.svg' }
             ]
         };
-        // Normal catalog for Code mode — no long-horizon distinction
+        // Normal catalog for Code mode — no long-horizon distinction. Every
+        // model here is served through NVIDIA's NIM catalog (one NVIDIA_API_KEY).
         const CODE_MODEL_CATALOG = [
-            { value: 'gemma', name: 'Gemma 4', provider: 'Google', desc: 'Gemma-4 31B — fastest', strength: 'fast', logo: 'logos/gemma.svg' },
-            { value: 'glimmer', name: 'Kimi K3', provider: 'Moonshot AI', desc: 'Most efficient for everyday tasks', strength: 'strong', logo: 'logos/kimi.svg' },
-            { value: 'ultra', name: 'Nemotron Ultra', provider: 'NVIDIA', desc: 'nvidia/nemotron-3-ultra-550b-a55b — strongest', strength: 'strong', logo: 'logos/nvidia.svg' },
-            { value: 'laguna', name: 'Laguna XS 2.1', provider: 'Poolside', desc: 'poolside/laguna-xs-2.1', strength: 'strong', logo: 'logos/poolside.svg' },
-            { value: 'super', name: 'Nemotron Super', provider: 'NVIDIA', desc: 'nvidia/nemotron-3-super-120b-a12b', strength: 'strong', logo: 'logos/nvidia.svg' },
-            { value: 'step-flash', name: 'GLM 5.3', provider: 'Z.ai', desc: 'z-ai/glm-5.3', strength: 'strong', logo: 'logos/glm.svg' }
+            { value: 'flash', name: 'GLM 5.3 Flash', provider: 'Z.ai', desc: 'z-ai/glm-5.3-flash — fastest', strength: 'fast', logo: 'logos/glm.svg' },
+            { value: 'pro', name: 'Kimi K3.1 Pro', provider: 'Moonshot AI', desc: 'Most efficient for everyday tasks', strength: 'strong', logo: 'logos/kimi.svg' },
+            { value: 'super', name: 'Nemotron 3.5 Super VL', provider: 'NVIDIA', desc: 'nvidia/nemotron-3.5-super-vl-120b-a12b — strongest', strength: 'strong', logo: 'logos/nvidia.svg' },
+            { value: 'mistral', name: 'Mistral Large 4', provider: 'Mistral AI', desc: 'mistralai/mistral-large-4-1t-a52b', strength: 'strong', logo: 'logos/mistral.svg' },
+            { value: 'minimax', name: 'MiniMax M3.1 Flash', provider: 'MiniMax AI', desc: 'minimaxai/minimax-m3.1-flash', strength: 'fast', logo: 'logos/minimax.svg' }
         ];
 
         const LEVEL_OPTIONS = {
@@ -3556,7 +3556,7 @@
                 match = CODE_MODEL_CATALOG.find(m => m.value === field.value);
                 // fallback to alias map for old keys (medium/strong/fast)
                 if (!match) {
-                    const aliasMap = { 'medium':'glimmer', 'strong':'ultra', 'fast':'gemma' };
+                    const aliasMap = { 'medium':'pro', 'strong':'super', 'fast':'flash' };
                     match = CODE_MODEL_CATALOG.find(m => m.value === (aliasMap[field.value] || ''));
                 }
             } else {
@@ -3564,7 +3564,7 @@
                 match = models.find(m => m.value === field.value);
                 if (!match) match = models[0];
             }
-            modelPickerLabel.textContent = match ? match.name : 'GLM 5.3';
+            modelPickerLabel.textContent = match ? match.name : 'GLM 5.3 Flash';
             modelPickerLogo.src = match ? match.logo : 'logos/glm.svg';
             modelPickerLogo.alt = match ? match.name : '';
             modelPickerLevel.textContent = currentLevelLabel();
@@ -3617,8 +3617,8 @@
                 // Claude-like: main panel shows ONLY current model (like Sonnet 5 row) + Effort + More models
                 let current = CODE_MODEL_CATALOG.find(m => m.value === field.value);
                 if (!current) {
-                    const aliasMap = { 'medium':'glimmer', 'strong':'ultra', 'fast':'gemma' };
-                    current = CODE_MODEL_CATALOG.find(m => m.value === (aliasMap[field.value] || 'glimmer')) || CODE_MODEL_CATALOG[1];
+                    const aliasMap = { 'medium':'pro', 'strong':'super', 'fast':'flash' };
+                    current = CODE_MODEL_CATALOG.find(m => m.value === (aliasMap[field.value] || 'pro')) || CODE_MODEL_CATALOG[1];
                 }
                 pickerModelList.innerHTML = `
                 <button type="button" class="picker-row picker-model-row" onclick="selectModel('${current.value}')">

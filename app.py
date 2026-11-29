@@ -15,8 +15,8 @@ from urllib.parse import urlencode
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Tuple
 
-# Silence the known-benign ChatNVIDIA registry warning for kimi-k3 /
-# glm-5.3 ("type is unknown and inference may fail"). It fires on
+# Silence the known-benign ChatNVIDIA registry warning for kimi-k3.1-pro /
+# glm-5.3-flash ("type is unknown and inference may fail"). It fires on
 # every ChatNVIDIA(...) construction even when inference succeeds, and buries
 # the real error lines in deploy logs (e.g. Render).
 warnings.filterwarnings(
@@ -106,8 +106,8 @@ DEEP_THINK_DEPTH_INSTRUCTION = (
     "to write out a complete final answer — an unfinished answer is worse than a slightly less exhaustive one."
 )
 
-KIMI_MODEL = "moonshotai/kimi-k3"
-GLM_MODEL = "z-ai/glm-5.3"
+KIMI_MODEL = "moonshotai/kimi-k3.1-pro"
+GLM_MODEL = "z-ai/glm-5.3-flash"
 
 # ChatNVIDIA builds both requests and aiohttp clients. A zero timeout disables
 # aiohttp reads but is invalid for requests, so use a long valid transport
@@ -163,16 +163,17 @@ def get_effective_thinking_config(thinking_level: str, deep_think: bool = False)
 
 
 # langchain-nvidia-ai-endpoints ships a local registry of known model ids
-# (determine_model()). Nemotron/Gemma are in it, so building a ChatNVIDIA for
-# them resolves instantly with no network call. Kimi K3 and GLM 5.3
-# are NOT in the installed package's registry (they shipped after this pip
-# version), so ChatNVIDIA._finalize() falls back to a LIVE GET /v1/models
-# call every single time one of those clients is constructed, just to check
-# the id is real. get_llm()/get_code_llm() used to build a brand-new
-# ChatNVIDIA per chat message, so every Kimi/GLM message was secretly
-# costing 2 NVIDIA API calls (the /v1/models check + the actual completion)
-# instead of 1 — burning through NVIDIA's per-model rate limit twice as fast
-# and surfacing as 429 Too Many Requests specifically on those two models.
+# (determine_model()). Nemotron is in it, so building a ChatNVIDIA for
+# it resolves instantly with no network call. Kimi K3.1 Pro, GLM 5.3 Flash,
+# Mistral Large, and MiniMax M3.1 Flash are NOT in the installed package's
+# registry (they shipped after this pip version), so ChatNVIDIA._finalize()
+# falls back to a LIVE GET /v1/models call every single time one of those
+# clients is constructed, just to check the id is real. get_llm()/
+# get_code_llm() used to build a brand-new ChatNVIDIA per chat message, so
+# every one of those messages was secretly costing 2 NVIDIA API calls (the
+# /v1/models check + the actual completion) instead of 1 — burning through
+# NVIDIA's per-model rate limit twice as fast and surfacing as 429 Too Many
+# Requests specifically on those models.
 # Caching the client per (model, temperature, max_tokens, timeout) combo
 # means that validation call only ever fires once per combo for the life of
 # the process, not once per message.
@@ -189,7 +190,7 @@ def _get_chat_nvidia_client(model_name: str, temperature: float, max_tokens: int
 
 
 def get_llm(model_type: str, temperature: float, max_tokens: int, deep_think: bool = False) -> ChatNVIDIA:
-    """Create the selected Chat-mode model (GLM 5.3 / Nemotron / Kimi)."""
+    """Create the selected Chat-mode model (GLM 5.3 Flash / Nemotron / Kimi K3.1 Pro)."""
     model_name = KIMI_MODEL
     model_type_clean = (model_type or "balanced").strip().lower()
     if model_type_clean == "fast":
@@ -198,9 +199,10 @@ def get_llm(model_type: str, temperature: float, max_tokens: int, deep_think: bo
         model_name = "nvidia/nemotron-3-ultra-550b-a55b"
     elif model_type_clean == "balanced":
         model_name = KIMI_MODEL
-    # Kimi and GLM 5.3 use the same unbounded Chat transport as Nemotron, but
-    # their temperature still gets pinned to 1.0 where their NIM endpoint
-    # requires it for coherent output. Speed and correctness are separate.
+    # Kimi and GLM 5.3 Flash use the same unbounded Chat transport as
+    # Nemotron, but their temperature still gets pinned to 1.0 where their
+    # NIM endpoint requires it for coherent output. Speed and correctness
+    # are separate.
     if _requires_fixed_temperature(model_name):
         temperature = 1.0
     max_tokens = _clamp_max_tokens(model_name, max_tokens)
@@ -211,21 +213,25 @@ def get_llm(model_type: str, temperature: float, max_tokens: int, deep_think: bo
     return _get_chat_nvidia_client(model_name, temperature, max_tokens, transport_timeout)
 
 
-# Code-mode models — normal picker (no long-horizon tier, same budget as Chat)
+NEMOTRON_SUPER_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+MISTRAL_MODEL = "mistralai/mistral-large-4-1t-a52b"
+MINIMAX_MODEL = "minimaxai/minimax-m3.1-flash"
+
+# Code-mode models — normal picker (no long-horizon tier, same budget as Chat).
+# Every Code-mode model (same as Chat-mode) is served through NVIDIA's NIM
+# catalog via ChatNVIDIA — one NVIDIA_API_KEY, no other provider key needed.
 CODE_MODEL_MAP = {
-    "gemma": "google/gemma-4-31b-it",
-    "fast": "google/gemma-4-31b-it",
-    "glimmer": "moonshotai/kimi-k3",
-    "medium": "moonshotai/kimi-k3",
-    "ultra": "nvidia/nemotron-3-ultra-550b-a55b",
-    "strong": "nvidia/nemotron-3-ultra-550b-a55b",
-    "laguna": "poolside/laguna-xs-2.1",
-    "super": "nvidia/nemotron-3-super-120b-a12b",
-    "step-flash": GLM_MODEL,
+    "flash": GLM_MODEL,          # z-ai/glm-5.3-flash — fastest
+    "fast": GLM_MODEL,           # alias
+    "pro": KIMI_MODEL,           # moonshotai/kimi-k3.1-pro
+    "medium": KIMI_MODEL,        # alias
+    "super": NEMOTRON_SUPER_MODEL,  # nvidia/nemotron-3.5-super-vl-120b-a12b — strongest
+    "strong": NEMOTRON_SUPER_MODEL,  # alias
+    "mistral": MISTRAL_MODEL,    # mistralai/mistral-large-4-1t-a52b
+    "minimax": MINIMAX_MODEL,    # minimaxai/minimax-m3.1-flash
 }
-DEFAULT_CODE_MODEL = "gemma"  # was "glimmer" (Kimi K3) — see the model_type comment
-# on ChatRequest: Kimi's always-on reasoning trades speed for depth, which isn't
-# the right unconfigured default for a "feels instant" chat/code experience.
+DEFAULT_CODE_MODEL = "flash"  # GLM 5.3 Flash — fastest, best for a "feels instant"
+# unconfigured chat/code default.
 
 
 # --- Per-model compatibility helpers ---
@@ -279,10 +285,10 @@ def _get_retry_delay(attempt: int, retry_after: Optional[str] = None) -> float:
 
 
 # NVIDIA NIM hard ceilings (docs.api.nvidia.com, 2026-08):
-#   glm-5.3    max_tokens 1..16384, reasoning_effort: none|high|max
-#   kimi-k3    thinking is always on; give it enough headroom to
-#              think AND answer, but keep a ceiling so a verbose
-#              reasoning pass can't eat the whole transport window.
+#   glm-5.3-flash   max_tokens 1..16384, reasoning_effort: none|high|max
+#   kimi-k3.1-pro   thinking is always on; give it enough headroom to
+#                   think AND answer, but keep a ceiling so a verbose
+#                   reasoning pass can't eat the whole transport window.
 _GLM_MAX_TOKENS = 16384
 _KIMI_MIN_TOKENS = 8000
 _KIMI_MAX_TOKENS = 65536
