@@ -263,12 +263,33 @@ def _requires_fixed_temperature(model_name: str) -> bool:
 
 
 def _is_429_error(exc: Exception) -> bool:
-    """Detect 429 Too Many Requests from OpenAI / NVIDIA / ChatNVIDIA."""
+    """Detect transient 'too busy right now' errors worth retrying with backoff:
+    429 Too Many Requests, AND the NVIDIA NIM router's 503 "Overloaded" response
+    (seen as `router policy class "default" queue max_wait_ms limit reached` —
+    its internal request queue hit its own wait-time ceiling before a worker
+    freed up for a given model, e.g. Kimi K3.1 Pro). Despite the name, this
+    covers both: a 503-overload failure is just as transient and retry-shaped
+    as a 429, and previously fell through uncaught, raising immediately with
+    no retry at all and surfacing as a hard "I could not generate..." error."""
     status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
-    if status == 429:
+    if status in (429, 503):
         return True
     msg = str(exc).lower()
-    return "429" in msg or "too many requests" in msg or "rate limit" in msg
+    return (
+        "429" in msg or "too many requests" in msg or "rate limit" in msg
+        or "503" in msg or "overloaded" in msg or "max_wait_ms" in msg or "router policy" in msg
+    )
+
+
+def _user_facing_error_message(exc: Exception, default: str) -> str:
+    """After every retry in invoke_model() is exhausted, give the user an
+    accurate reason instead of the same generic failure text for every kind
+    of error. An overload (429/503, see _is_429_error) is the provider being
+    saturated right now, not a real failure, so say that explicitly — it's
+    worth a user retrying shortly, unlike a genuine error."""
+    if _is_429_error(exc):
+        return "The AI model is overloaded right now. Please wait a moment and try again."
+    return default
 
 
 def _get_retry_delay(attempt: int, retry_after: Optional[str] = None) -> float:
@@ -959,10 +980,11 @@ async def invoke_model(messages: List[BaseMessage], llm: ChatNVIDIA, progress=No
                     except Exception:
                         pass
                     delay = _get_retry_delay(attempt, retry_after)
-                    print(f"[ChatNVIDIA] 429 hit (ainvoke), retry {attempt+1}/3 after {delay:.1f}s")
+                    _reason = "Overloaded" if getattr(exc, "status_code", None) == 503 or "503" in str(exc) or "overloaded" in str(exc).lower() else "Rate limited"
+                    print(f"[ChatNVIDIA] {_reason} hit (ainvoke), retry {attempt+1}/3 after {delay:.1f}s")
                     try:
                         if isinstance(progress, list):
-                            progress.append({"step": "retry", "label": "Rate limited", "detail": f"Rate limit hit, retrying in {delay:.1f}s ({attempt+1}/3)..."})
+                            progress.append({"step": "retry", "label": _reason, "detail": f"{_reason}, retrying in {delay:.1f}s ({attempt+1}/3)..."})
                     except Exception:
                         pass
                     await asyncio.sleep(delay)
@@ -1099,9 +1121,10 @@ async def invoke_model(messages: List[BaseMessage], llm: ChatNVIDIA, progress=No
                 except Exception:
                     pass
                 delay = _get_retry_delay(attempt, retry_after)
-                print(f"[ChatNVIDIA] 429 hit (astream), retry {attempt+1}/3 after {delay:.1f}s")
+                _reason = "Overloaded" if getattr(exc, "status_code", None) == 503 or "503" in str(exc) or "overloaded" in str(exc).lower() else "Rate limited"
+                print(f"[ChatNVIDIA] {_reason} hit (astream), retry {attempt+1}/3 after {delay:.1f}s")
                 try:
-                    await publish_progress(progress, "retry", "Rate limited", f"Rate limit hit, retrying in {delay:.1f}s ({attempt+1}/3)...")
+                    await publish_progress(progress, "retry", _reason, f"{_reason}, retrying in {delay:.1f}s ({attempt+1}/3)...")
                 except Exception:
                     pass
                 await asyncio.sleep(delay)
@@ -2405,13 +2428,13 @@ async def _run_agent(request: Any, session: dict, emit) -> dict:
 
         if action == "final":
             final_text = turn["content"] or thought or "Done."
-            # Don't emit THOUGHT as live thought bullet for final turn — it would duplicate the answer (e.g., Hello!...).
-            # Keep it in activities for workflow history if distinct, but final answer streams as prose like Claude.
-            if thought:
-                activities.append({"kind": _classify_note_kind(thought), "text": thought})
-                # Only emit as workflow note if distinct from final answer, not as thinking bullet
-                if thought.strip() != final_text.strip():
-                    await emit({"type": "agent_message", "text": thought})
+            # A final turn's THOUGHT is just the model's own reasoning about how
+            # to respond (e.g. "The user said hi — I'll greet them back") — not a
+            # real workflow step. Unlike every other action below, it is never
+            # recorded as an activity or emitted as an agent_message: either of
+            # those renders as a permanent note row (or a live status line) right
+            # under the final answer, which just duplicates what the answer
+            # itself already says (see the "Thought for Ns" + repeated note bug).
             await emit({"type": "final_message", "text": final_text})
             if plan_steps:
                 await emit({"type": "step_progress", "index": len(plan_steps), "total": len(plan_steps)})
@@ -2901,7 +2924,7 @@ async def stream_code_agent(request: Any, session: dict, session_id: str):
         print(f"[{session_id}] Code agent failed: {exc}")
         traceback.print_exc()
         result = {
-            "response": "I could not generate code right now. Please try again.",
+            "response": _user_facing_error_message(exc, "I could not generate code right now. Please try again."),
             "code": "", "language": "", "files": {}, "file_languages": {}, "show_preview": False,
         }
         yield f'data: {json.dumps({"type": "message_reset"}, ensure_ascii=False)}\n\n'
@@ -3339,7 +3362,7 @@ async def generate_stream(request: ChatRequest, session: dict, session_id: str):
         traceback.print_exc()
         # Surface short actionable error to UI (no keys/tokens), keep generic fallback
         yield f"data: {json.dumps({'type': 'ERROR', 'message': str(exc)[:500]})}\n\n"
-        final_response = "I could not generate a response right now. Please try again."
+        final_response = _user_facing_error_message(exc, "I could not generate a response right now. Please try again.")
         yield f"data: {json.dumps({'type': 'message', 'assistant_message': final_response, 'conversation_id': session_id, 'session_id': session_id})}\n\n"
     reasoning_content = "\n".join(
         event.get("text", "") for event in reasoning_events if event.get("text")
@@ -3376,7 +3399,7 @@ async def code_chat(request: CodeChatRequest):
         print(f"[{request.session_id}] Code agent failed: {exc}")
         traceback.print_exc()
         result = {
-            "response": "I could not generate code right now. Please try again.",
+            "response": _user_facing_error_message(exc, "I could not generate code right now. Please try again."),
             "code": "",
             "language": "",
             "files": {},
@@ -3698,7 +3721,7 @@ async def chat(request: ChatRequest):
     except Exception as exc:
         print(f"[{request.session_id}] Response generation failed: {exc}")
         traceback.print_exc()
-        response = "I could not generate a response right now. Please try again."
+        response = _user_facing_error_message(exc, "I could not generate a response right now. Please try again.")
     reasoning_content = "\n".join(
         event.get("detail", "") for event in thinking_steps if event.get("detail")
     ).strip()
