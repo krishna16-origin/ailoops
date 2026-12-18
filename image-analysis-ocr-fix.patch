@@ -92,7 +92,7 @@ diff --git a/rag_engine.py b/rag_engine.py
  
  
  # ---------------------------------------------------------------------------
-@@ -76,22 +78,33 @@
+@@ -76,22 +78,38 @@
  CHUNK_CHARS = 1100                         # target characters per retrieval chunk
  CHUNK_OVERLAP = 150                        # char overlap carried into the next chunk
  TOP_K_DEFAULT = 6                          # chunks returned per retrieval call
@@ -119,15 +119,20 @@ diff --git a/rag_engine.py b/rag_engine.py
 +# picker). Both Chat mode and Code mode share this backend preprocessing pass
 +# via NVIDIA_API_KEY so uploaded images and screenshots are analyzed and OCR'd
 +# regardless of which text/code model the user selected.
++NVIDIA_INLINE_IMAGE_MAX_B64_BYTES = 165_000  # Keep inline data URIs safely under NVIDIA NVCF's 180KB limit
 +VISION_MODEL = os.getenv("NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
 +VISION_FALLBACK_MODELS = (
 +    "nvidia/nemotron-3.5-super-vl-120b-a12b",
 +    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
++    "moonshotai/kimi-k3.1-pro",
++    "mistralai/mistral-large-4-1t-a52b",
 +)
 +OCR_MODEL = os.getenv("NVIDIA_OCR_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
 +OCR_FALLBACK_MODELS = (
 +    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 +    "nvidia/nemotron-3.5-super-vl-120b-a12b",
++    "moonshotai/kimi-k3.1-pro",
++    "mistralai/mistral-large-4-1t-a52b",
 +)
 +PARSE_MODEL = os.getenv("NVIDIA_PARSE_MODEL", "nvidia/nemotron-3.5-parse")
 +PARSE_ENDPOINT_URL = os.getenv(
@@ -137,7 +142,7 @@ diff --git a/rag_engine.py b/rag_engine.py
  PARSE_IMAGE_MAX_DIM = 2200                 # OCR needs crisper text than general vision needs
  
  TEXT_EXTS = {".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv", ".json",
-@@ -212,22 +225,34 @@
+@@ -212,22 +230,34 @@
          return data
      try:
          img = Image.open(io.BytesIO(data))
@@ -185,7 +190,7 @@ diff --git a/rag_engine.py b/rag_engine.py
          buf = io.BytesIO()
          img.save(buf, format="JPEG", quality=quality)
          return buf.getvalue()
-@@ -257,12 +282,120 @@
+@@ -257,12 +287,174 @@
      "caption)."
  )
  
@@ -227,13 +232,79 @@ diff --git a/rag_engine.py b/rag_engine.py
 +    return cleaned.strip()
 +
 +
++def _encode_image_for_nvidia_vlm(
++    data: bytes,
++    max_dim: int = VISION_IMAGE_MAX_DIM,
++    max_b64_bytes: int = NVIDIA_INLINE_IMAGE_MAX_B64_BYTES,
++) -> str:
++    """Adaptively compress an image to JPEG base64 so it stays under NVIDIA
++    NIM's ~180KB inline NVCF payload limit without sacrificing legibility."""
++    dim_steps = [d for d in (max_dim, 1280, 1024, 800, 640) if d <= max_dim]
++    if not dim_steps:
++        dim_steps = [max_dim]
++    quality_steps = (85, 75, 65, 55, 45)
++    best_b64 = ""
++    for dim in dim_steps:
++        for quality in quality_steps:
++            jpeg_bytes = _downscale_image(data, max_dim=dim, quality=quality)
++            b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
++            best_b64 = b64
++            if len(b64) <= max_b64_bytes:
++                return b64
++    return best_b64
++
++
++def _build_nvidia_vlm_payload(
++    model_name: str,
++    image_b64: str,
++    prompt: str,
++    temperature: float,
++    max_tokens: int,
++    minimal: bool = False,
++) -> Dict[str, Any]:
++    lower = model_name.lower()
++    # Reasoning VLMs need enough token headroom or thinking disabled so
++    # message.content is never left empty/null after reasoning_content.
++    effective_max_tokens = max(max_tokens, 4096)
++    if "kimi" in lower or "mistral" in lower:
++        effective_max_tokens = max(effective_max_tokens, 8192)
++    payload: Dict[str, Any] = {
++        "model": model_name,
++        "messages": [
++            {
++                "role": "user",
++                "content": [
++                    {"type": "text", "text": prompt},
++                    {
++                        "type": "image_url",
++                        "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
++                    },
++                ],
++            }
++        ],
++        "max_tokens": effective_max_tokens,
++        "stream": False,
++    }
++    # Kimi requires default/fixed temperature=1.0 on NVIDIA NIM; omit custom temp on Kimi.
++    if "kimi" not in lower:
++        payload["temperature"] = temperature
++    if not minimal:
++        if "nemotron-3.5-super-vl" in lower:
++            payload["chat_template_kwargs"] = {"enable_thinking": False}
++        elif "nemotron-3-nano-omni" in lower:
++            payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_budget": 0}
++        elif "kimi" in lower or "mistral" in lower:
++            payload["reasoning_effort"] = "low"
++    return payload
++
++
 +async def _invoke_nvidia_vlm(
 +    image_b64: str,
 +    prompt: str,
 +    models: List[str],
 +    *,
 +    temperature: float = 0.2,
-+    max_tokens: int = 2048,
++    max_tokens: int = 4096,
 +    timeout: float = 75.0,
 +) -> Tuple[Optional[str], Optional[str], Optional[str]]:
 +    """Call NVIDIA's OpenAI-compatible chat completions endpoint directly with
@@ -253,47 +324,35 @@ diff --git a/rag_engine.py b/rag_engine.py
 +
 +    async with httpx.AsyncClient(timeout=timeout) as client:
 +        for model_name in models:
-+            payload: Dict[str, Any] = {
-+                "model": model_name,
-+                "messages": [
-+                    {
-+                        "role": "user",
-+                        "content": [
-+                            {"type": "text", "text": prompt},
-+                            {
-+                                "type": "image_url",
-+                                "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
-+                            },
-+                        ],
-+                    }
-+                ],
-+                "temperature": temperature,
-+                "max_tokens": max_tokens,
-+                "stream": False,
-+            }
-+            # Keep Nemotron 3.5 Super VL snappy for internal vision/OCR passes.
-+            if "nemotron-3.5-super-vl" in model_name.lower():
-+                payload["reasoning_effort"] = "low"
-+
-+            try:
-+                resp = await client.post(url, headers=headers, json=payload)
-+                if resp.status_code != 200:
-+                    last_error = f"{model_name}: HTTP {resp.status_code} {resp.text[:200]}"
-+                    print(f"[rag_engine] NVIDIA VLM error ({last_error})")
-+                    continue
-+                body = resp.json()
-+                choices = body.get("choices") or []
-+                if not choices:
-+                    last_error = f"{model_name}: empty choices"
-+                    continue
-+                msg = choices[0].get("message") or {}
-+                content = _strip_think_tags(_coerce_text(msg.get("content") or ""))
-+                if content:
-+                    return content, model_name, None
-+                last_error = f"{model_name}: empty content"
-+            except Exception as exc:
-+                last_error = f"{model_name}: {exc.__class__.__name__}: {exc}"
-+                print(f"[rag_engine] NVIDIA VLM request failed ({last_error})")
++            for minimal in (False, True):
++                payload = _build_nvidia_vlm_payload(
++                    model_name, image_b64, prompt, temperature, max_tokens, minimal=minimal
++                )
++                try:
++                    resp = await client.post(url, headers=headers, json=payload)
++                    if resp.status_code in (400, 422) and not minimal:
++                        print(f"[rag_engine] {model_name} returned HTTP {resp.status_code}; retrying with minimal payload.")
++                        continue
++                    if resp.status_code != 200:
++                        last_error = f"{model_name}: HTTP {resp.status_code} {resp.text[:200]}"
++                        print(f"[rag_engine] NVIDIA VLM error ({last_error})")
++                        break
++                    body = resp.json()
++                    choices = body.get("choices") or []
++                    if not choices:
++                        last_error = f"{model_name}: empty choices"
++                        break
++                    msg = choices[0].get("message") or {}
++                    content = _strip_think_tags(_coerce_text(msg.get("content") or ""))
++                    if content:
++                        return content, model_name, None
++                    last_error = f"{model_name}: empty content (finish_reason={choices[0].get('finish_reason')})"
++                    print(f"[rag_engine] NVIDIA VLM returned empty content ({last_error})")
++                    break
++                except Exception as exc:
++                    last_error = f"{model_name}: {exc.__class__.__name__}: {exc}"
++                    print(f"[rag_engine] NVIDIA VLM request failed ({last_error})")
++                    break
 +
 +    return None, None, last_error
 +
@@ -310,7 +369,7 @@ diff --git a/rag_engine.py b/rag_engine.py
      width = height = None
      fmt = None
      if Image is not None:
-@@ -273,71 +406,51 @@
+@@ -273,71 +465,50 @@
          except Exception:
              pass
  
@@ -358,11 +417,10 @@ diff --git a/rag_engine.py b/rag_engine.py
 -_PARSE_TAG_RE = re.compile(r"<[^>\n]{1,40}>")
 +        return {"analysis": note, "used_vision_model": False, "vision_model": None}
 +
-+    small = await asyncio.to_thread(_downscale_image, data, VISION_IMAGE_MAX_DIM, 88)
-+    b64 = base64.b64encode(small).decode("utf-8")
++    b64 = await asyncio.to_thread(_encode_image_for_nvidia_vlm, data, VISION_IMAGE_MAX_DIM)
 +    models = _ordered_unique_models(VISION_MODEL, VISION_FALLBACK_MODELS)
 +    text, used_model, last_err = await _invoke_nvidia_vlm(
-+        b64, _VISION_PROMPT, models, temperature=0.2, max_tokens=2048, timeout=75.0
++        b64, _VISION_PROMPT, models, temperature=0.2, max_tokens=4096, timeout=75.0
 +    )
 +    if text:
 +        return {"analysis": text, "used_vision_model": True, "vision_model": used_model}
@@ -419,7 +477,7 @@ diff --git a/rag_engine.py b/rag_engine.py
          cleaned = _PARSE_TAG_RE.sub(" ", raw)
          cleaned = re.sub(r"[ \t]+", " ", cleaned)
          cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-@@ -345,6 +458,36 @@
+@@ -345,6 +516,35 @@
      except Exception as exc:
          print(f"[rag_engine] Nemotron Parse extraction failed for {filename}: {exc}")
          return None
@@ -439,11 +497,10 @@ diff --git a/rag_engine.py b/rag_engine.py
 +    if parsed:
 +        return {"text": parsed, "source": PARSE_MODEL}
 +
-+    hi_res = await asyncio.to_thread(_downscale_image, data, PARSE_IMAGE_MAX_DIM, 92)
-+    b64 = base64.b64encode(hi_res).decode("utf-8")
++    b64 = await asyncio.to_thread(_encode_image_for_nvidia_vlm, data, PARSE_IMAGE_MAX_DIM)
 +    models = _ordered_unique_models(OCR_MODEL, OCR_FALLBACK_MODELS)
 +    text, used_model, last_err = await _invoke_nvidia_vlm(
-+        b64, _OCR_PROMPT, models, temperature=0.0, max_tokens=3000, timeout=75.0
++        b64, _OCR_PROMPT, models, temperature=0.0, max_tokens=4096, timeout=75.0
 +    )
 +    if not text:
 +        print(f"[rag_engine] VLM OCR extraction failed for {filename}: {last_err}")
@@ -456,7 +513,7 @@ diff --git a/rag_engine.py b/rag_engine.py
  
  
  # ---------------------------------------------------------------------------
-@@ -546,6 +689,7 @@
+@@ -546,6 +746,7 @@
          "error": None,
          "thumbnail": None,
          "used_vision_model": False,
@@ -464,7 +521,7 @@ diff --git a/rag_engine.py b/rag_engine.py
          "used_document_parser": False,
          "content_type": content_type or "application/octet-stream",
          "_content": data,
-@@ -593,27 +737,28 @@
+@@ -593,27 +794,36 @@
          raw_pieces: List[Tuple[Optional[int], str]] = []  # (page_number, text)
  
          if kind == "image":
@@ -486,21 +543,31 @@ diff --git a/rag_engine.py b/rag_engine.py
              )
 -            record["used_vision_model"] = analysis["used_vision_model"]
 -            record["used_document_parser"] = bool(parsed_text)
+-            content = analysis["analysis"]
+-            if parsed_text:
+-                content += (
+-                    "\n\n---\nDOCUMENT TEXT EXTRACTION (verbatim OCR via NVIDIA Nemotron "
+-                    "Parse — trust this over the description above for exact wording, "
+-                    "numbers, or table contents):\n" + parsed_text
 +            ocr_text = (ocr_result or {}).get("text")
 +            record["used_vision_model"] = bool(analysis.get("used_vision_model"))
 +            record["used_ocr"] = bool(ocr_text)
 +            record["used_document_parser"] = bool(ocr_text)
-             content = analysis["analysis"]
--            if parsed_text:
-+            if ocr_text:
-                 content += (
--                    "\n\n---\nDOCUMENT TEXT EXTRACTION (verbatim OCR via NVIDIA Nemotron "
--                    "Parse — trust this over the description above for exact wording, "
--                    "numbers, or table contents):\n" + parsed_text
-+                    "\n\n---\nOCR TEXT EXTRACTION (verbatim extracted text — trust this "
-+                    "over the visual description above for exact wording, code, error "
-+                    "messages, numbers, or table contents):\n" + ocr_text
++            if analysis.get("used_vision_model"):
++                content = analysis["analysis"]
++                if ocr_text:
++                    content += (
++                        "\n\n---\nOCR TEXT EXTRACTION (verbatim extracted text — trust this "
++                        "over the visual description above for exact wording, code, error "
++                        "messages, numbers, or table contents):\n" + ocr_text
++                    )
++            elif ocr_text:
++                content = (
++                    "OCR TEXT EXTRACTION (verbatim extracted text from the uploaded image):\n"
++                    + ocr_text
                  )
++            else:
++                content = analysis["analysis"]
              raw_pieces = [(None, content)]
 -            record["summary"] = _short_summary(analysis["analysis"])
 +            summary_source = analysis["analysis"] if analysis.get("used_vision_model") else (ocr_text or analysis["analysis"])
@@ -508,7 +575,7 @@ diff --git a/rag_engine.py b/rag_engine.py
  
          elif kind == "pdf":
              pages = await _extract_pdf(data)
-@@ -756,7 +901,7 @@
+@@ -756,7 +966,7 @@
      return "\n\n---\n\n".join(blocks)
  
  
