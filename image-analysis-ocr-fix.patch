@@ -1,0 +1,655 @@
+diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -882,8 +882,8 @@
+     if rag_text:
+         system_text += (
+             "\n\nRELEVANT CONTENT FROM THE USER'S UPLOADED FILES/IMAGES (retrieved via semantic search over "
+-            "everything they've attached this session — for images, this is a detailed vision-model analysis "
+-            "of the image, not the raw pixels):\n"
++            "everything they've attached this session — for images, this includes both a detailed vision-model "
++            "analysis and verbatim OCR text extraction, not raw pixels):\n"
+             + rag_text
+             + "\n\nCRITICAL: When the user's question concerns something they uploaded (a document, photo, "
+             "screenshot, spreadsheet, etc.), answer primarily from this retrieved content, quoting or citing "
+@@ -1761,7 +1761,7 @@
+     repo_block = f"\n\nFETCHED REPOSITORY PREVIEW (read-only, Plan mode only):\n{repo_context}" if repo_context else ""
+     rag_block = (
+         "\n\nRELEVANT CONTENT FROM THE USER'S UPLOADED FILES/IMAGES (retrieved via semantic search; for images "
+-        "this is a vision-model analysis, not raw pixels — treat it as ground truth about what the image "
++        "this includes both a vision-model analysis and verbatim OCR text extraction, not raw pixels — treat both as ground truth about what the image "
+         f"contains):\n{rag_context}"
+         if rag_context else ""
+     )
+@@ -1903,7 +1903,7 @@
+     skill_block = _matching_skill_blocks(latest_user_text)
+     rag_block = (
+         "\n\nRELEVANT CONTENT FROM THE USER'S UPLOADED FILES/IMAGES (retrieved via semantic search; for images "
+-        "this is a vision-model analysis, not raw pixels — treat it as ground truth about what the image "
++        "this includes both a vision-model analysis and verbatim OCR text extraction, not raw pixels — treat both as ground truth about what the image "
+         f"contains):\n{rag_context}"
+         if rag_context else ""
+     )
+@@ -3374,7 +3374,11 @@
+ async def code_chat(request: CodeChatRequest):
+     session = get_session(request.session_id)
+     session["messages"] = trim_memory(session["messages"])
+-    session["messages"].append(HumanMessage(content=request.message))
++    effective_message = (request.message or "").strip()
++    if not effective_message and request.attachment_ids:
++        effective_message = "Please analyze the attached file(s)/image(s)."
++        request.message = effective_message
++    session["messages"].append(HumanMessage(content=effective_message))
+     if request.stream:
+         return StreamingResponse(
+             stream_code_agent(request, session, request.session_id),
+@@ -3704,7 +3708,11 @@
+ async def chat(request: ChatRequest):
+     session = get_session(request.session_id)
+     session["messages"] = trim_memory(session["messages"])
+-    session["messages"].append(HumanMessage(content=request.message))
++    effective_message = (request.message or "").strip()
++    if not effective_message and request.attachment_ids:
++        effective_message = "Please analyze the attached file(s)/image(s)."
++        request.message = effective_message
++    session["messages"].append(HumanMessage(content=effective_message))
+     if request.stream:
+         return StreamingResponse(
+             generate_stream(request, session, request.session_id),
+diff --git a/rag_engine.py b/rag_engine.py
+--- a/rag_engine.py
++++ b/rag_engine.py
+@@ -37,6 +37,7 @@
+ import io
+ import re
+ import math
++import json
+ import base64
+ import hashlib
+ import traceback
+@@ -45,10 +46,10 @@
+ from datetime import datetime, timezone
+ from typing import List, Dict, Any, Optional, Tuple
+ 
++import httpx
+ import numpy as np
+ 
+-from langchain_core.messages import HumanMessage
+-from langchain_nvidia_ai_endpoints import ChatNVIDIA, NVIDIAEmbeddings
++from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
+ 
+ import session_store
+ 
+@@ -63,9 +64,10 @@
+     _docx = None
+ 
+ try:
+-    from PIL import Image
++    from PIL import Image, ImageOps
+ except Exception:  # pragma: no cover
+     Image = None
++    ImageOps = None
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -76,22 +78,33 @@
+ CHUNK_CHARS = 1100                         # target characters per retrieval chunk
+ CHUNK_OVERLAP = 150                        # char overlap carried into the next chunk
+ TOP_K_DEFAULT = 6                          # chunks returned per retrieval call
+-MAX_CONTEXT_CHARS_PER_CHUNK = 900          # how much of a chunk is shown to the model
++MAX_CONTEXT_CHARS_PER_CHUNK = 1400         # how much of a chunk is shown to the model
+ EMBED_DIM_FALLBACK = 512                   # dimensionality of the local hash embedding
+ VISION_IMAGE_MAX_DIM = 1600                # downscale before sending to the vision model
+ THUMB_MAX_DIM = 360                        # downscale for the small UI thumbnail
+ 
++NVIDIA_API_BASE_URL = os.getenv("NVIDIA_API_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
+ NVIDIA_EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
+-VISION_MODEL = os.getenv("NVIDIA_VISION_MODEL", "meta/llama-3.2-90b-vision-instruct")
+-# Nemotron Parse is a separate, purpose-built OCR/document-parsing pass that
+-# runs on every image upload ALONGSIDE the general vision analysis above —
+-# it is never exposed as a selectable chat model. It exists purely so the
+-# text/tables/layout in a screenshot, scan, or photo of a document come
+-# through verbatim in the RAG context that gets handed to whichever chat
+-# model the user has actually picked (GLM 5.3, Kimi, Gemma, a Nemotron chat
+-# model, Poolside, ...) — the extraction happens here, once, in the shared
+-# upload pipeline, so it "just works" no matter which model answers.
+-PARSE_MODEL = os.getenv("NVIDIA_PARSE_MODEL", "nvidia/nemotron-parse-2.0")
++
++# Internal-only NVIDIA vision & OCR models (never exposed in the frontend model
++# picker). Both Chat mode and Code mode share this backend preprocessing pass
++# via NVIDIA_API_KEY so uploaded images and screenshots are analyzed and OCR'd
++# regardless of which text/code model the user selected.
++VISION_MODEL = os.getenv("NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
++VISION_FALLBACK_MODELS = (
++    "nvidia/nemotron-3.5-super-vl-120b-a12b",
++    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
++)
++OCR_MODEL = os.getenv("NVIDIA_OCR_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
++OCR_FALLBACK_MODELS = (
++    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
++    "nvidia/nemotron-3.5-super-vl-120b-a12b",
++)
++PARSE_MODEL = os.getenv("NVIDIA_PARSE_MODEL", "nvidia/nemotron-3.5-parse")
++PARSE_ENDPOINT_URL = os.getenv(
++    "NVIDIA_PARSE_ENDPOINT_URL",
++    "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse",
++)
+ PARSE_IMAGE_MAX_DIM = 2200                 # OCR needs crisper text than general vision needs
+ 
+ TEXT_EXTS = {".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv", ".json",
+@@ -212,22 +225,34 @@
+         return data
+     try:
+         img = Image.open(io.BytesIO(data))
+-        w, h = img.size
+-        # For large JPEGs, ask libjpeg to decode straight to (roughly) the target
+-        # size instead of decoding at full resolution and resizing afterwards.
+-        # This is a large, well-known speedup (often several times faster) for
+-        # multi-megapixel phone photos and is why a single upload could feel
+-        # slow before: we were fully decoding the original photo twice (once
+-        # for the small UI thumbnail, once again later for the vision model).
+-        try:
+-            img.draft("RGB", (max_dim, max_dim))
+-        except Exception:
+-            pass
+-        img = img.convert("RGB")
++        if ImageOps is not None:
++            try:
++                img = ImageOps.exif_transpose(img)
++            except Exception:
++                pass
++        # For large opaque JPEGs, ask libjpeg to decode straight to (roughly)
++        # the target size instead of decoding at full resolution first.
++        if (img.format or "").upper() == "JPEG":
++            try:
++                img.draft("RGB", (max_dim, max_dim))
++            except Exception:
++                pass
++        # Composite transparent PNGs/WebPs onto a white background so dark text
++        # on transparent screenshots stays legible after JPEG encoding.
++        has_alpha = img.mode in ("RGBA", "LA", "PA") or (
++            img.mode == "P" and "transparency" in (img.info or {})
++        )
++        if has_alpha:
++            rgba = img.convert("RGBA")
++            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
++            img = Image.alpha_composite(bg, rgba).convert("RGB")
++        else:
++            img = img.convert("RGB")
+         w, h = img.size
+         scale = min(1.0, max_dim / max(w, h)) if max(w, h) else 1.0
+         if scale < 1.0:
+-            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
++            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BILINEAR)
++            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), resample)
+         buf = io.BytesIO()
+         img.save(buf, format="JPEG", quality=quality)
+         return buf.getvalue()
+@@ -257,12 +282,120 @@
+     "caption)."
+ )
+ 
++_OCR_PROMPT = (
++    "You are a precision OCR engine. Extract ALL visible text from this image verbatim "
++    "(printed text, handwriting, numbers, code snippets, terminal output, error messages, "
++    "UI labels, buttons, headers, footers, captions, and table cells).\n"
++    "- Preserve exact spelling, casing, punctuation, symbols, indentation, and reading order.\n"
++    "- Format tables as clean Markdown tables and code/logs inside fenced code blocks.\n"
++    "- Do NOT describe the image, do NOT summarize, and do NOT add commentary.\n"
++    "- If there is genuinely no legible text in the image, reply with exactly: NO_TEXT_DETECTED"
++)
++
++_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
++_PARSE_TAG_RE = re.compile(r"<[^>\n]{1,40}>")
++
++
++def _get_nvidia_api_key() -> str:
++    key = (os.getenv("NVIDIA_API_KEY") or "").strip()
++    if not key or key.lower() == "demo":
++        return ""
++    return key
++
++
++def _ordered_unique_models(primary: str, fallbacks: Tuple[str, ...]) -> List[str]:
++    ordered: List[str] = []
++    for m in (primary, *fallbacks):
++        m_clean = (m or "").strip()
++        if m_clean and m_clean not in ordered:
++            ordered.append(m_clean)
++    return ordered
++
++
++def _strip_think_tags(text: str) -> str:
++    cleaned = _THINK_BLOCK_RE.sub("", text or "")
++    # Handle an unclosed <think> tag if a reasoning model hit max_tokens mid-thought.
++    if "<think>" in cleaned.lower():
++        cleaned = re.split(r"<think>", cleaned, maxsplit=1, flags=re.IGNORECASE)[0]
++    return cleaned.strip()
++
++
++async def _invoke_nvidia_vlm(
++    image_b64: str,
++    prompt: str,
++    models: List[str],
++    *,
++    temperature: float = 0.2,
++    max_tokens: int = 2048,
++    timeout: float = 75.0,
++) -> Tuple[Optional[str], Optional[str], Optional[str]]:
++    """Call NVIDIA's OpenAI-compatible chat completions endpoint directly with
++    an image_url data URI, trying each internal model in order until one
++    returns non-empty text. Returns (text, model_used, last_error)."""
++    api_key = _get_nvidia_api_key()
++    if not api_key:
++        return None, None, "NVIDIA_API_KEY not configured"
++
++    url = f"{NVIDIA_API_BASE_URL}/chat/completions"
++    headers = {
++        "Authorization": f"Bearer {api_key}",
++        "Accept": "application/json",
++        "Content-Type": "application/json",
++    }
++    last_error: Optional[str] = None
++
++    async with httpx.AsyncClient(timeout=timeout) as client:
++        for model_name in models:
++            payload: Dict[str, Any] = {
++                "model": model_name,
++                "messages": [
++                    {
++                        "role": "user",
++                        "content": [
++                            {"type": "text", "text": prompt},
++                            {
++                                "type": "image_url",
++                                "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
++                            },
++                        ],
++                    }
++                ],
++                "temperature": temperature,
++                "max_tokens": max_tokens,
++                "stream": False,
++            }
++            # Keep Nemotron 3.5 Super VL snappy for internal vision/OCR passes.
++            if "nemotron-3.5-super-vl" in model_name.lower():
++                payload["reasoning_effort"] = "low"
++
++            try:
++                resp = await client.post(url, headers=headers, json=payload)
++                if resp.status_code != 200:
++                    last_error = f"{model_name}: HTTP {resp.status_code} {resp.text[:200]}"
++                    print(f"[rag_engine] NVIDIA VLM error ({last_error})")
++                    continue
++                body = resp.json()
++                choices = body.get("choices") or []
++                if not choices:
++                    last_error = f"{model_name}: empty choices"
++                    continue
++                msg = choices[0].get("message") or {}
++                content = _strip_think_tags(_coerce_text(msg.get("content") or ""))
++                if content:
++                    return content, model_name, None
++                last_error = f"{model_name}: empty content"
++            except Exception as exc:
++                last_error = f"{model_name}: {exc.__class__.__name__}: {exc}"
++                print(f"[rag_engine] NVIDIA VLM request failed ({last_error})")
++
++    return None, None, last_error
++
+ 
+ async def _analyze_image(data: bytes, filename: str) -> dict:
+-    """Runs a vision-capable model over the image for a deep, structured analysis.
+-    Falls back to lightweight Pillow-based metadata if no NVIDIA_API_KEY is
+-    configured or the vision call fails for any reason, so an upload never
+-    hard-fails just because live vision analysis wasn't available."""
++    """Runs an internal NVIDIA vision-language model over the image for a deep,
++    structured analysis. Falls back across active NVIDIA vision models and
++    finally to lightweight Pillow metadata if no NVIDIA_API_KEY is configured
++    or all vision calls fail."""
+     width = height = None
+     fmt = None
+     if Image is not None:
+@@ -273,71 +406,51 @@
+         except Exception:
+             pass
+ 
+-    if not os.getenv("NVIDIA_API_KEY") or (os.getenv("NVIDIA_API_KEY") or "").strip().lower() in ("demo", ""):
++    if not _get_nvidia_api_key():
+         note = "[Demo mode — no NVIDIA_API_KEY configured, so this image was not analyzed by a vision model.]"
+         if width:
+             note += f" File appears to be a {fmt or 'image'} image, {width}x{height}px."
+-        return {"analysis": note, "used_vision_model": False}
+-
+-    try:
+-        small = _downscale_image(data)
+-        b64 = base64.b64encode(small).decode("utf-8")
+-        llm = ChatNVIDIA(model=VISION_MODEL, temperature=0.2, max_completion_tokens=1500, timeout=90)
+-        message = HumanMessage(content=[
+-            {"type": "text", "text": _VISION_PROMPT},
+-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+-        ])
+-        result = await llm.ainvoke([message])
+-        text = _coerce_text(getattr(result, "content", "") or "").strip()
+-        return {"analysis": text or "[Vision model returned no analysis for this image.]", "used_vision_model": True}
+-    except Exception as exc:
+-        print(f"[rag_engine] Vision analysis failed for {filename}: {exc}")
+-        fallback = f"[Vision analysis unavailable right now ({exc.__class__.__name__}).]"
+-        if width:
+-            fallback += f" File is a {fmt or 'image'} image, {width}x{height}px."
+-        return {"analysis": fallback, "used_vision_model": False}
+-
+-
+-# Nemotron Parse's required task prompt. Per NVIDIA's own NIM docs this model
+-# accepts ONLY an image plus this exact kind of control-token string as the
+-# text turn — no system prompt, no extra instructions, no conversation, no
+-# tool calls, no follow-up questions (all unsupported by the model itself).
+-# <predict_bbox><predict_classes><output_markdown> asks for layout-tagged,
+-# markdown-formatted text; <predict_no_text_in_pic> lets it cleanly say
+-# "no text here" for a photo instead of inventing something.
+-_NEMOTRON_PARSE_PROMPT = "<predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
+-
+-# Nemotron Parse interleaves its actual output with layout/bbox/class control
+-# tokens, e.g. <class_Title>, <bbox>...</bbox> — none of that is documented
+-# down to an exact grammar, so rather than parsing it precisely this just
+-# strips anything that looks like one of the model's own angle-bracket
+-# tokens and collapses the leftover whitespace, keeping only the readable
+-# text/markdown content.
+-_PARSE_TAG_RE = re.compile(r"<[^>\n]{1,40}>")
++        return {"analysis": note, "used_vision_model": False, "vision_model": None}
++
++    small = await asyncio.to_thread(_downscale_image, data, VISION_IMAGE_MAX_DIM, 88)
++    b64 = base64.b64encode(small).decode("utf-8")
++    models = _ordered_unique_models(VISION_MODEL, VISION_FALLBACK_MODELS)
++    text, used_model, last_err = await _invoke_nvidia_vlm(
++        b64, _VISION_PROMPT, models, temperature=0.2, max_tokens=2048, timeout=75.0
++    )
++    if text:
++        return {"analysis": text, "used_vision_model": True, "vision_model": used_model}
++
++    print(f"[rag_engine] Vision analysis failed for {filename}: {last_err}")
++    fallback = f"[Vision analysis unavailable right now ({last_err or 'unknown error'}).]"
++    if width:
++        fallback += f" File is a {fmt or 'image'} image, {width}x{height}px."
++    return {"analysis": fallback, "used_vision_model": False, "vision_model": None}
+ 
+ 
+ async def _parse_document_with_nemotron(data: bytes, filename: str) -> Optional[str]:
+-    """Best-effort OCR/document-structure extraction via nvidia/nemotron-parse-2.0.
+-
+-    This is purely additive: it runs next to _analyze_image() (never instead
+-    of it) for every image upload, regardless of which chat model the user
+-    has selected, and is silently skipped on any failure — a document upload
+-    should never fail just because this extra pass didn't come back."""
+-    if not os.getenv("NVIDIA_API_KEY") or (os.getenv("NVIDIA_API_KEY") or "").strip().lower() in ("demo", ""):
++    """Tier-1 OCR/document-structure extraction via NVIDIA Nemotron 3.5 Parse
++    REST endpoint (multipart upload). Returns cleaned Markdown text or None."""
++    api_key = _get_nvidia_api_key()
++    if not api_key or not PARSE_ENDPOINT_URL:
+         return None
+     try:
+-        small = _downscale_image(data, max_dim=PARSE_IMAGE_MAX_DIM, quality=90)
+-        b64 = base64.b64encode(small).decode("utf-8")
+-        llm = ChatNVIDIA(model=PARSE_MODEL, temperature=0.0, max_completion_tokens=3000, timeout=90)
+-        # Single HumanMessage, no system prompt — Nemotron Parse doesn't
+-        # support conversational instruction-following, so anything more
+-        # than image + task prompt here would be ignored at best.
+-        message = HumanMessage(content=[
+-            {"type": "text", "text": _NEMOTRON_PARSE_PROMPT},
+-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+-        ])
+-        result = await llm.ainvoke([message])
+-        raw = _coerce_text(getattr(result, "content", "") or "").strip()
++        small = await asyncio.to_thread(_downscale_image, data, PARSE_IMAGE_MAX_DIM, 92)
++        headers = {
++            "Authorization": f"Bearer {api_key}",
++            "Accept": "application/json",
++        }
++        files = {
++            "document": ("image.jpg", small, "image/jpeg"),
++            "options": (None, json.dumps({"decoding": {"max_output_tokens": 4096}}), "application/json"),
++        }
++        async with httpx.AsyncClient(timeout=25.0) as client:
++            resp = await client.post(PARSE_ENDPOINT_URL, headers=headers, files=files)
++        if resp.status_code != 200:
++            print(f"[rag_engine] Nemotron Parse HTTP {resp.status_code} for {filename}; falling back to VLM OCR.")
++            return None
++        body = resp.json()
++        raw = _coerce_text(body.get("content") or body.get("text") or "").strip()
+         cleaned = _PARSE_TAG_RE.sub(" ", raw)
+         cleaned = re.sub(r"[ \t]+", " ", cleaned)
+         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+@@ -345,6 +458,36 @@
+     except Exception as exc:
+         print(f"[rag_engine] Nemotron Parse extraction failed for {filename}: {exc}")
+         return None
++
++
++async def _extract_ocr_text(data: bytes, filename: str) -> dict:
++    """Dedicated OCR extraction pass for uploaded images.
++
++    1. Tries NVIDIA's dedicated Nemotron Parse endpoint first when available.
++    2. Falls back to an internal NVIDIA OCR-capable VLM pass at higher
++       resolution (2200px) so verbatim text, code, error logs, numbers, and
++       tables are reliably extracted using NVIDIA_API_KEY alone."""
++    if not _get_nvidia_api_key():
++        return {"text": None, "source": None}
++
++    parsed = await _parse_document_with_nemotron(data, filename)
++    if parsed:
++        return {"text": parsed, "source": PARSE_MODEL}
++
++    hi_res = await asyncio.to_thread(_downscale_image, data, PARSE_IMAGE_MAX_DIM, 92)
++    b64 = base64.b64encode(hi_res).decode("utf-8")
++    models = _ordered_unique_models(OCR_MODEL, OCR_FALLBACK_MODELS)
++    text, used_model, last_err = await _invoke_nvidia_vlm(
++        b64, _OCR_PROMPT, models, temperature=0.0, max_tokens=3000, timeout=75.0
++    )
++    if not text:
++        print(f"[rag_engine] VLM OCR extraction failed for {filename}: {last_err}")
++        return {"text": None, "source": None}
++
++    normalized = text.strip().strip("`").strip()
++    if normalized.upper() in ("NO_TEXT_DETECTED", "NO TEXT DETECTED", "(NONE)", "NONE"):
++        return {"text": None, "source": used_model}
++    return {"text": text.strip(), "source": used_model}
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -546,6 +689,7 @@
+         "error": None,
+         "thumbnail": None,
+         "used_vision_model": False,
++        "used_ocr": False,
+         "used_document_parser": False,
+         "content_type": content_type or "application/octet-stream",
+         "_content": data,
+@@ -593,27 +737,28 @@
+         raw_pieces: List[Tuple[Optional[int], str]] = []  # (page_number, text)
+ 
+         if kind == "image":
+-            # General scene/description analysis and the Nemotron Parse OCR/
+-            # document-structure pass run concurrently — two independent
+-            # NVIDIA vision calls over the same image, combined below. Either
+-            # one can fail without affecting the other (see their own
+-            # try/except blocks), and neither is ever surfaced as a "model"
+-            # the user picks — this is pure backend preprocessing.
+-            analysis, parsed_text = await asyncio.gather(
++            # General visual analysis and dedicated OCR extraction run
++            # concurrently via internal NVIDIA vision/OCR models (never exposed
++            # in the frontend picker). Either pass can fail without blocking
++            # the other, and both feed into Chat mode and Code mode context.
++            analysis, ocr_result = await asyncio.gather(
+                 _analyze_image(data, filename),
+-                _parse_document_with_nemotron(data, filename),
++                _extract_ocr_text(data, filename),
+             )
+-            record["used_vision_model"] = analysis["used_vision_model"]
+-            record["used_document_parser"] = bool(parsed_text)
++            ocr_text = (ocr_result or {}).get("text")
++            record["used_vision_model"] = bool(analysis.get("used_vision_model"))
++            record["used_ocr"] = bool(ocr_text)
++            record["used_document_parser"] = bool(ocr_text)
+             content = analysis["analysis"]
+-            if parsed_text:
++            if ocr_text:
+                 content += (
+-                    "\n\n---\nDOCUMENT TEXT EXTRACTION (verbatim OCR via NVIDIA Nemotron "
+-                    "Parse — trust this over the description above for exact wording, "
+-                    "numbers, or table contents):\n" + parsed_text
++                    "\n\n---\nOCR TEXT EXTRACTION (verbatim extracted text — trust this "
++                    "over the visual description above for exact wording, code, error "
++                    "messages, numbers, or table contents):\n" + ocr_text
+                 )
+             raw_pieces = [(None, content)]
+-            record["summary"] = _short_summary(analysis["analysis"])
++            summary_source = analysis["analysis"] if analysis.get("used_vision_model") else (ocr_text or analysis["analysis"])
++            record["summary"] = _short_summary(summary_source)
+ 
+         elif kind == "pdf":
+             pages = await _extract_pdf(data)
+@@ -756,7 +901,7 @@
+     return "\n\n---\n\n".join(blocks)
+ 
+ 
+-def get_all_text_for_files(session: dict, file_ids: List[str], max_chars_per_file: int = 6000) -> str:
++def get_all_text_for_files(session: dict, file_ids: List[str], max_chars_per_file: int = 12000) -> str:
+     """Direct, non-semantic context for files attached to THIS turn — no
+     embed-and-search round trip. If the user just uploaded a file and is
+     asking about it in the same message, it's already known to be relevant;
+diff --git a/test_image_analysis.py b/test_image_analysis.py
+new file mode 100644
+--- /dev/null
++++ b/test_image_analysis.py
+@@ -0,0 +1,131 @@
++import asyncio
++import io
++import os
++import pathlib
++import sys
++import types
++import unittest
++from unittest.mock import patch
++
++from PIL import Image
++
++# Allow running tests even in environments without langchain_nvidia_ai_endpoints installed.
++if "langchain_nvidia_ai_endpoints" not in sys.modules:
++    stub = types.ModuleType("langchain_nvidia_ai_endpoints")
++    stub.NVIDIAEmbeddings = object
++    sys.modules["langchain_nvidia_ai_endpoints"] = stub
++
++import rag_engine
++
++
++def _make_png_bytes(mode="RGBA", size=(120, 80), color=(0, 0, 0, 0)) -> bytes:
++    img = Image.new(mode, size, color)
++    buf = io.BytesIO()
++    img.save(buf, format="PNG")
++    return buf.getvalue()
++
++
++class _FakeResponse:
++    def __init__(self, status_code: int, payload: dict):
++        self.status_code = status_code
++        self._payload = payload
++        self.text = str(payload)
++
++    def json(self):
++        return self._payload
++
++
++class ImageAnalysisAndOcrTests(unittest.TestCase):
++    def test_uses_active_internal_nvidia_models_not_deprecated_ones(self):
++        self.assertNotIn("llama-3.2", rag_engine.VISION_MODEL)
++        self.assertNotIn("nemotron-parse-2.0", rag_engine.PARSE_MODEL)
++        self.assertEqual(rag_engine.VISION_MODEL, "nvidia/nemotron-3.5-super-vl-120b-a12b")
++        self.assertEqual(rag_engine.OCR_MODEL, "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
++        self.assertEqual(rag_engine.PARSE_MODEL, "nvidia/nemotron-3.5-parse")
++
++    def test_internal_image_and_ocr_models_not_added_to_frontend(self):
++        frontend = pathlib.Path(__file__).with_name("frontend") / "index.html"
++        html = frontend.read_text(encoding="utf-8")
++        self.assertNotIn("nemotron-3-nano-omni-30b-a3b-reasoning", html)
++        self.assertNotIn("nemotron-3.5-parse", html)
++        self.assertNotIn("llama-3.2-90b-vision-instruct", html)
++
++    def test_downscale_composites_transparent_png_onto_white(self):
++        raw = _make_png_bytes(mode="RGBA", size=(100, 60), color=(0, 0, 0, 0))
++        out = rag_engine._downscale_image(raw, max_dim=200, quality=90)
++        decoded = Image.open(io.BytesIO(out))
++        self.assertEqual(decoded.format, "JPEG")
++        r, g, b = decoded.getpixel((10, 10))
++        self.assertGreater(r, 240)
++        self.assertGreater(g, 240)
++        self.assertGreater(b, 240)
++
++    def test_strip_think_tags(self):
++        raw = "<think>internal chain of thought</think>\nDESCRIPTION: A dashboard."
++        self.assertEqual(rag_engine._strip_think_tags(raw), "DESCRIPTION: A dashboard.")
++
++    def test_process_upload_combines_vision_analysis_and_ocr_fallback(self):
++        raw = _make_png_bytes(mode="RGB", size=(200, 100), color=(255, 255, 255))
++        session = {"id": "sess-test"}
++        called_models = []
++
++        class _MockAsyncClient:
++            def __init__(self, *args, **kwargs):
++                pass
++
++            async def __aenter__(self):
++                return self
++
++            async def __aexit__(self, exc_type, exc, tb):
++                return False
++
++            async def post(self, url, headers=None, json=None, files=None):
++                if "nemotron-3.5-parse" in url:
++                    # Simulate Parse endpoint unavailable on free key -> triggers VLM OCR fallback
++                    return _FakeResponse(404, {"detail": "not available"})
++                model = json["model"]
++                called_models.append(model)
++                prompt_text = json["messages"][0]["content"][0]["text"]
++                if "precision OCR engine" in prompt_text:
++                    return _FakeResponse(
++                        200,
++                        {"choices": [{"message": {"content": "TypeError: Cannot read properties of undefined"}}]},
++                    )
++                # Simulate primary vision model 503 once -> verify fallback model succeeds
++                if model == "nvidia/nemotron-3.5-super-vl-120b-a12b":
++                    return _FakeResponse(503, {"detail": "overloaded"})
++                return _FakeResponse(
++                    200,
++                    {
++                        "choices": [
++                            {
++                                "message": {
++                                    "content": "<think>checking</think>DESCRIPTION: Browser DevTools console showing a JS error."
++                                }
++                            }
++                        ]
++                    },
++                )
++
++        async def _run():
++            with patch.dict(os.environ, {"NVIDIA_API_KEY": "nvapi-test-key"}):
++                with patch.object(rag_engine.httpx, "AsyncClient", _MockAsyncClient):
++                    with patch.object(rag_engine, "_get_embedder", return_value=None):
++                        rec = await rag_engine.process_upload("screenshot.png", raw, "image/png", session)
++                        ctx, _ = await rag_engine.build_context(
++                            session, "Fix this error", attachment_ids=[rec["id"]]
++                        )
++                        return rec, ctx
++
++        rec, ctx = asyncio.run(_run())
++        self.assertEqual(rec["status"], "ready")
++        self.assertTrue(rec["used_vision_model"])
++        self.assertTrue(rec["used_ocr"])
++        self.assertIn("Browser DevTools console", ctx)
++        self.assertIn("OCR TEXT EXTRACTION", ctx)
++        self.assertIn("TypeError: Cannot read properties of undefined", ctx)
++        self.assertIn("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", called_models)
++
++
++if __name__ == "__main__":
++    unittest.main()
