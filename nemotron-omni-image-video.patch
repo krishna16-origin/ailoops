@@ -215,7 +215,7 @@ index 0000000..3c83575
 +        print(f"[omni_vision] analysis failed for {label or kind}: {exc.__class__.__name__}: {exc}{detail}")
 +        return None
 diff --git a/rag_engine.py b/rag_engine.py
-index 14e66b8..52aaa9c 100644
+index 14e66b8..d3efdcd 100644
 --- a/rag_engine.py
 +++ b/rag_engine.py
 @@ -47,10 +47,10 @@ from typing import List, Dict, Any, Optional, Tuple
@@ -231,10 +231,11 @@ index 14e66b8..52aaa9c 100644
  
  try:
      import pypdf
-@@ -82,17 +82,8 @@ VISION_IMAGE_MAX_DIM = 1600                # downscale before sending to the vis
+@@ -81,18 +81,10 @@ EMBED_DIM_FALLBACK = 512                   # dimensionality of the local hash em
+ VISION_IMAGE_MAX_DIM = 1600                # downscale before sending to the vision model
  THUMB_MAX_DIM = 360                        # downscale for the small UI thumbnail
  
- NVIDIA_EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
+-NVIDIA_EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
 -VISION_MODEL = os.getenv("NVIDIA_VISION_MODEL", "meta/llama-3.2-90b-vision-instruct")
 -# Nemotron Parse is a separate, purpose-built OCR/document-parsing pass that
 -# runs on every image upload ALONGSIDE the general vision analysis above —
@@ -246,12 +247,14 @@ index 14e66b8..52aaa9c 100644
 -# upload pipeline, so it "just works" no matter which model answers.
 -PARSE_MODEL = os.getenv("NVIDIA_PARSE_MODEL", "nvidia/nemotron-parse-2.0")
 -PARSE_IMAGE_MAX_DIM = 2200                 # OCR needs crisper text than general vision needs
++# nv-embedqa-e5-v5 was retired 2026-08-25; this is NVIDIA's current embedding model.
++NVIDIA_EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nemotron-3-embed-1b")
 +# Image and video understanding is handled by a single internal model
 +# (see omni_vision.py); no other vision/OCR model is used.
  
  TEXT_EXTS = {".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv", ".json",
               ".yaml", ".yml", ".xml", ".ini", ".cfg", ".toml", ".env"}
-@@ -103,8 +94,19 @@ CODE_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".cpp", ".cc",
+@@ -103,8 +95,19 @@ CODE_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".cpp", ".cc",
  PDF_EXTS = {".pdf"}
  DOCX_EXTS = {".docx"}
  IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"}
@@ -272,7 +275,7 @@ index 14e66b8..52aaa9c 100644
  
  
  def _ext(filename: str) -> str:
-@@ -112,10 +114,12 @@ def _ext(filename: str) -> str:
+@@ -112,10 +115,12 @@ def _ext(filename: str) -> str:
  
  
  def classify(filename: str, content_type: str = "") -> str:
@@ -286,7 +289,7 @@ index 14e66b8..52aaa9c 100644
      if ext in PDF_EXTS:
          return "pdf"
      if ext in DOCX_EXTS:
-@@ -279,72 +283,51 @@ async def _analyze_image(data: bytes, filename: str) -> dict:
+@@ -279,72 +284,51 @@ async def _analyze_image(data: bytes, filename: str) -> dict:
              note += f" File appears to be a {fmt or 'image'} image, {width}x{height}px."
          return {"analysis": note, "used_vision_model": False}
  
@@ -404,7 +407,16 @@ index 14e66b8..52aaa9c 100644
  
  
  # ---------------------------------------------------------------------------
-@@ -593,26 +576,15 @@ async def process_upload(filename: str, data: bytes, content_type: str, session:
+@@ -408,7 +392,7 @@ def _get_embedder() -> Optional[NVIDIAEmbeddings]:
+     if NVIDIA_EMBED_MODEL in _embedder_cache:
+         return _embedder_cache[NVIDIA_EMBED_MODEL]
+     try:
+-        embedder = NVIDIAEmbeddings(model=NVIDIA_EMBED_MODEL)
++        embedder = NVIDIAEmbeddings(model=NVIDIA_EMBED_MODEL, truncate="END")
+         _embedder_cache[NVIDIA_EMBED_MODEL] = embedder
+         return embedder
+     except Exception as exc:
+@@ -593,26 +577,15 @@ async def process_upload(filename: str, data: bytes, content_type: str, session:
          raw_pieces: List[Tuple[Optional[int], str]] = []  # (page_number, text)
  
          if kind == "image":
@@ -439,7 +451,7 @@ index 14e66b8..52aaa9c 100644
              record["summary"] = _short_summary(analysis["analysis"])
  
          elif kind == "pdf":
-@@ -742,6 +714,9 @@ async def retrieve(session: dict, query: str, top_k: int = TOP_K_DEFAULT,
+@@ -742,6 +715,9 @@ async def retrieve(session: dict, query: str, top_k: int = TOP_K_DEFAULT,
      return [{"score": round(float(score), 4), **{k: v for k, v in c.items() if k != "vector"}} for score, c in top]
  
  
@@ -449,7 +461,7 @@ index 14e66b8..52aaa9c 100644
  def format_context(chunks: List[dict], max_chars_per_chunk: int = MAX_CONTEXT_CHARS_PER_CHUNK) -> str:
      if not chunks:
          return ""
-@@ -751,7 +726,7 @@ def format_context(chunks: List[dict], max_chars_per_chunk: int = MAX_CONTEXT_CH
+@@ -751,7 +727,7 @@ def format_context(chunks: List[dict], max_chars_per_chunk: int = MAX_CONTEXT_CH
          text = c["text"]
          if len(text) > max_chars_per_chunk:
              text = text[:max_chars_per_chunk].rstrip() + "…"
@@ -458,7 +470,7 @@ index 14e66b8..52aaa9c 100644
          blocks.append(f"[FILE: {c['filename']}{loc}{kind_tag} — relevance {c['score']:.2f}]\n{text}")
      return "\n\n---\n\n".join(blocks)
  
-@@ -777,11 +752,59 @@ def get_all_text_for_files(session: dict, file_ids: List[str], max_chars_per_fil
+@@ -777,11 +753,59 @@ def get_all_text_for_files(session: dict, file_ids: List[str], max_chars_per_fil
          text = "\n\n".join(c["text"] for c in cs)
          if len(text) > max_chars_per_file:
              text = text[:max_chars_per_file].rstrip() + "…"
@@ -519,7 +531,7 @@ index 14e66b8..52aaa9c 100644
  async def build_context(session: dict, query: str, attachment_ids: Optional[List[str]] = None,
                           top_k: int = TOP_K_DEFAULT) -> Tuple[str, List[dict]]:
      """Convenience wrapper: retrieve + format in one call. Returns
-@@ -800,10 +823,13 @@ async def build_context(session: dict, query: str, attachment_ids: Optional[List
+@@ -800,10 +824,13 @@ async def build_context(session: dict, query: str, attachment_ids: Optional[List
          direct_text = get_all_text_for_files(session, attachment_ids)
          other_ids = {c["file_id"] for c in session["rag_chunks"]} - set(attachment_ids)
          chunks, retrieved_text = [], ""
@@ -536,10 +548,10 @@ index 14e66b8..52aaa9c 100644
      return format_context(chunks), chunks
 diff --git a/test_omni_vision.py b/test_omni_vision.py
 new file mode 100644
-index 0000000..f62fae1
+index 0000000..19c9adc
 --- /dev/null
 +++ b/test_omni_vision.py
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,200 @@
 +import json
 +import os
 +import pathlib
@@ -664,11 +676,15 @@ index 0000000..f62fae1
 +        self.assertIn("unavailable", out["analysis"])
 +        self.assertIn("8x8px", out["analysis"])
 +
++    def test_embedding_default_is_not_a_retired_model(self):
++        self.assertEqual(rag_engine.NVIDIA_EMBED_MODEL, "nvidia/nemotron-3-embed-1b")
++
 +    def test_retired_models_are_gone_from_source(self):
 +        src = pathlib.Path(rag_engine.__file__).read_text(encoding="utf-8").lower()
 +        self.assertNotIn("llama-3.2", src)
 +        self.assertNotIn("nemotron-parse", src)
 +        self.assertNotIn("chatnvidia", src)
++        self.assertNotIn("nv-embedqa-e5-v5\"", src.replace("nv-embedqa-e5-v5 was retired", ""))
 +
 +    async def test_video_upload_is_indexed_and_response_hides_model(self):
 +        session = {}
