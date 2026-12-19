@@ -1,0 +1,629 @@
+diff --git a/frontend/index.html b/frontend/index.html
+index 11f7524..7f10359 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -1721,7 +1721,7 @@
+                 </div>
+                 <div class="attachment-chips" id="attachmentChips" hidden></div>
+                 <textarea id="userInput" rows="1" placeholder="Describe your objective..." oninput="autoResize(this)" onkeydown="handleEnter(event)"></textarea>
+-                <input type="file" id="fileAttachInput" multiple hidden accept=".pdf,.docx,.txt,.md,.markdown,.rst,.log,.csv,.tsv,.json,.yaml,.yml,.xml,.ini,.cfg,.toml,.py,.js,.jsx,.ts,.tsx,.java,.c,.cpp,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sql,.sh,.bash,.html,.css,.scss,.vue,.svelte,.png,.jpg,.jpeg,.gif,.webp,.bmp" onchange="handleFileInputChange(event)">
++                <input type="file" id="fileAttachInput" multiple hidden accept=".pdf,.docx,.txt,.md,.markdown,.rst,.log,.csv,.tsv,.json,.yaml,.yml,.xml,.ini,.cfg,.toml,.py,.js,.jsx,.ts,.tsx,.java,.c,.cpp,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sql,.sh,.bash,.html,.css,.scss,.vue,.svelte,.png,.jpg,.jpeg,.gif,.webp,.bmp,.mp4" onchange="handleFileInputChange(event)">
+                 <div class="composer-toolbar">
+                     <div class="composer-toolbar-left">
+                     <div class="attach-menu" id="attachMenu">
+@@ -3829,6 +3829,7 @@
+         function guessKindClient(file) {
+             const type = (file.type || '').toLowerCase();
+             if (type.startsWith('image/')) return 'image';
++            if (type.startsWith('video/') || /\.mp4$/i.test(file.name || '')) return 'video';
+             if (type === 'application/pdf') return 'pdf';
+             if (type.includes('word') || /\.docx?$/i.test(file.name || '')) return 'docx';
+             return 'text';
+@@ -3838,6 +3839,7 @@
+             if (kind === 'pdf') return '📄';
+             if (kind === 'docx') return '📝';
+             if (kind === 'image') return '🖼️';
++            if (kind === 'video') return '🎬';
+             return '📎';
+         }
+ 
+diff --git a/omni_vision.py b/omni_vision.py
+new file mode 100644
+index 0000000..f52ff8d
+--- /dev/null
++++ b/omni_vision.py
+@@ -0,0 +1,176 @@
++"""
++omni_vision.py
++==============
++Backend-only multimodal (image + video) client for NVIDIA's hosted
++Nemotron 3 Nano Omni reasoning model.
++
++This model is an internal implementation detail: it is never listed in any
++model picker, never returned in an API response, and never named in text
++that is shown to (or could be echoed back to) the user. Callers get plain
++text back, or None when the model is unavailable, and are expected to fall
++back to whatever they used before.
++
++Hosted API facts this module relies on (docs.api.nvidia.com / NIM VLM docs):
++  * POST https://integrate.api.nvidia.com/v1/chat/completions, Bearer key.
++  * Media goes in user-message content parts: {"type": "image_url", ...} and
++    {"type": "video_url", ...}, each holding a `url` that may be a base64
++    data URI.
++  * Video: MP4, up to ~2 minutes.
++  * Thinking is on by default; `chat_template_kwargs.enable_thinking=false`
++    turns it off. With thinking on, the answer arrives in `content` and the
++    chain of thought in a separate `reasoning` field, and `content` can be
++    empty if max_tokens is too low.
++"""
++
++import os
++import re
++import asyncio
++import base64
++from typing import Any, Dict, Optional
++
++import httpx
++
++OMNI_MODEL = os.getenv("NVIDIA_OMNI_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
++OMNI_URL = os.getenv("NVIDIA_OMNI_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
++_NVCF_STATUS_URL = "https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/"
++
++# Raw-bytes ceiling for inline video. base64 inflates by ~33%, and NVIDIA does
++# not document an inline-payload limit for the hosted endpoint, so this is a
++# conservative, tunable guard rather than a documented number.
++OMNI_VIDEO_MAX_BYTES = int(os.getenv("NVIDIA_OMNI_VIDEO_MAX_BYTES", str(18 * 1024 * 1024)))
++
++_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
++
++_client: Optional[httpx.AsyncClient] = None
++
++
++def _api_key() -> Optional[str]:
++    key = (os.getenv("NVIDIA_API_KEY") or "").strip()
++    return None if key.lower() in ("", "demo") else key
++
++
++def is_configured() -> bool:
++    return _api_key() is not None
++
++
++def _get_client() -> httpx.AsyncClient:
++    global _client
++    if _client is None or _client.is_closed:
++        _client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0))
++    return _client
++
++
++def _data_uri(data: bytes, mime: str) -> str:
++    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
++
++
++def build_media_part(kind: str, data: bytes, mime: str) -> Dict[str, Any]:
++    if kind == "video":
++        return {"type": "video_url", "video_url": {"url": _data_uri(data, mime or "video/mp4")}}
++    return {"type": "image_url", "image_url": {"url": _data_uri(data, mime or "image/jpeg")}}
++
++
++def build_payload(prompt: str, media_part: Dict[str, Any], *, thinking: bool, max_tokens: int,
++                  with_extras: bool = True) -> Dict[str, Any]:
++    payload: Dict[str, Any] = {
++        "model": OMNI_MODEL,
++        "messages": [{"role": "user", "content": [media_part, {"type": "text", "text": prompt}]}],
++        "max_tokens": max_tokens,
++        "temperature": 0.6 if thinking else 0.2,
++        "top_p": 0.95,
++        "stream": False,
++    }
++    if with_extras:
++        if thinking:
++            payload["reasoning_budget"] = int(os.getenv("NVIDIA_OMNI_REASONING_BUDGET", "4096"))
++        else:
++            payload["chat_template_kwargs"] = {"enable_thinking": False}
++    return payload
++
++
++def extract_answer(body: Dict[str, Any]) -> Optional[str]:
++    """Final answer text only — never the reasoning trace."""
++    try:
++        message = (body.get("choices") or [{}])[0].get("message") or {}
++    except Exception:
++        return None
++    content = message.get("content")
++    if isinstance(content, list):
++        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
++    text = _THINK_BLOCK_RE.sub("", content or "")
++    # A truncated, unterminated <think> block means no usable answer.
++    if "<think>" in text.lower():
++        return None
++    text = text.strip()
++    return text or None
++
++
++async def _poll_pending(request_id: str, headers: Dict[str, str], deadline: float) -> Optional[Dict[str, Any]]:
++    """Hosted NVIDIA endpoints answer 202 + NVCF-REQID for slow jobs (long
++    videos). Poll until the job completes or the deadline passes."""
++    client = _get_client()
++    loop = asyncio.get_running_loop()
++    while loop.time() < deadline:
++        await asyncio.sleep(2.0)
++        resp = await client.get(_NVCF_STATUS_URL + request_id, headers=headers)
++        if resp.status_code == 202:
++            continue
++        if resp.status_code == 200:
++            return resp.json()
++        resp.raise_for_status()
++    return None
++
++
++async def _post(payload: Dict[str, Any], timeout: float) -> Optional[Dict[str, Any]]:
++    headers = {
++        "Authorization": f"Bearer {_api_key()}",
++        "Content-Type": "application/json",
++        "Accept": "application/json",
++    }
++    client = _get_client()
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + timeout
++    for attempt in range(3):
++        resp = await client.post(OMNI_URL, headers=headers, json=payload, timeout=timeout)
++        if resp.status_code == 202:
++            req_id = resp.headers.get("NVCF-REQID") or resp.headers.get("nvcf-reqid")
++            return await _poll_pending(req_id, headers, deadline) if req_id else None
++        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
++            await asyncio.sleep(1.5 * (attempt + 1))
++            continue
++        resp.raise_for_status()
++        return resp.json()
++    return None
++
++
++async def analyze(data: bytes, kind: str, mime: str, prompt: str, *, thinking: bool = False,
++                  max_tokens: int = 2048, timeout: float = 90.0, label: str = "") -> Optional[str]:
++    """Run the omni model over one image/video. Returns the answer text, or
++    None on any failure (callers fall back). Never raises."""
++    if not is_configured():
++        return None
++    if kind == "video" and len(data) > OMNI_VIDEO_MAX_BYTES:
++        print(f"[omni_vision] {label or 'video'} is {len(data)} bytes, over the "
++              f"{OMNI_VIDEO_MAX_BYTES}-byte inline limit; skipping.")
++        return None
++    if thinking:
++        # Leave room for the answer after the reasoning budget is spent.
++        max_tokens = max(max_tokens, int(os.getenv("NVIDIA_OMNI_REASONING_BUDGET", "4096")) + 2048)
++    media = build_media_part(kind, data, mime)
++    try:
++        try:
++            body = await _post(build_payload(prompt, media, thinking=thinking, max_tokens=max_tokens), timeout)
++        except httpx.HTTPStatusError as exc:
++            # The optional reasoning controls are the only non-standard fields;
++            # if the endpoint rejects them, retry once with a plain request.
++            if exc.response.status_code in (400, 422):
++                body = await _post(
++                    build_payload(prompt, media, thinking=thinking, max_tokens=max_tokens, with_extras=False),
++                    timeout,
++                )
++            else:
++                raise
++        return extract_answer(body or {})
++    except Exception as exc:
++        print(f"[omni_vision] analysis failed for {label or kind}: {exc.__class__.__name__}: {exc}")
++        return None
+diff --git a/rag_engine.py b/rag_engine.py
+index 14e66b8..aa203c2 100644
+--- a/rag_engine.py
++++ b/rag_engine.py
+@@ -51,6 +51,7 @@ from langchain_core.messages import HumanMessage
+ from langchain_nvidia_ai_endpoints import ChatNVIDIA, NVIDIAEmbeddings
+ 
+ import session_store
++import omni_vision
+ 
+ try:
+     import pypdf
+@@ -103,8 +104,19 @@ CODE_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".cpp", ".cc",
+ PDF_EXTS = {".pdf"}
+ DOCX_EXTS = {".docx"}
+ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"}
++# The video model accepts MP4 only, so that is all we advertise/accept.
++VIDEO_EXTS = {".mp4"}
+ 
+-ALL_SUPPORTED_EXTS = TEXT_EXTS | CODE_EXTS | PDF_EXTS | DOCX_EXTS | IMAGE_EXTS
++ALL_SUPPORTED_EXTS = TEXT_EXTS | CODE_EXTS | PDF_EXTS | DOCX_EXTS | IMAGE_EXTS | VIDEO_EXTS
++
++# At chat time, media attached to the current turn is re-examined with the
++# user's actual question (in addition to the generic analysis made at upload).
++# Set NVIDIA_OMNI_QUERY_TIME=0 to skip that extra call and use upload-time
++# analysis only.
++OMNI_QUERY_TIME = os.getenv("NVIDIA_OMNI_QUERY_TIME", "1").strip().lower() not in ("0", "false", "no", "off")
++OMNI_QUERY_THINKING = os.getenv("NVIDIA_OMNI_QUERY_THINKING", "0").strip().lower() in ("1", "true", "yes", "on")
++OMNI_QUERY_MAX_FILES = 3                   # media files re-examined per turn
++OMNI_QUERY_TIMEOUT = float(os.getenv("NVIDIA_OMNI_QUERY_TIMEOUT", "75"))
+ 
+ 
+ def _ext(filename: str) -> str:
+@@ -112,10 +124,12 @@ def _ext(filename: str) -> str:
+ 
+ 
+ def classify(filename: str, content_type: str = "") -> str:
+-    """Return 'image' | 'pdf' | 'docx' | 'code' | 'text' | 'unsupported'."""
++    """Return 'image' | 'video' | 'pdf' | 'docx' | 'code' | 'text' | 'unsupported'."""
+     ext = _ext(filename)
+     if ext in IMAGE_EXTS or (content_type or "").startswith("image/"):
+         return "image"
++    if ext in VIDEO_EXTS or (content_type or "").lower() == "video/mp4":
++        return "video"
+     if ext in PDF_EXTS:
+         return "pdf"
+     if ext in DOCX_EXTS:
+@@ -279,8 +293,16 @@ async def _analyze_image(data: bytes, filename: str) -> dict:
+             note += f" File appears to be a {fmt or 'image'} image, {width}x{height}px."
+         return {"analysis": note, "used_vision_model": False}
+ 
++    # Primary path: the internal multimodal model (see omni_vision.py). If it
++    # is unavailable or returns nothing, fall through to the previous vision
++    # model below so an upload still gets analyzed.
++    small = await asyncio.to_thread(_downscale_image, data)
++    omni_text = await omni_vision.analyze(small, "image", "image/jpeg", _VISION_PROMPT,
++                                          max_tokens=2048, label=filename)
++    if omni_text:
++        return {"analysis": omni_text, "used_vision_model": True}
++
+     try:
+-        small = _downscale_image(data)
+         b64 = base64.b64encode(small).decode("utf-8")
+         llm = ChatNVIDIA(model=VISION_MODEL, temperature=0.2, max_completion_tokens=1500, timeout=90)
+         message = HumanMessage(content=[
+@@ -298,6 +320,43 @@ async def _analyze_image(data: bytes, filename: str) -> dict:
+         return {"analysis": fallback, "used_vision_model": False}
+ 
+ 
++_VIDEO_PROMPT = (
++    "You are an advanced multimodal video analyst. Produce a thorough, structured "
++    "analysis of this video that a retrieval system will index and an AI assistant "
++    "will later rely on to answer questions about it — it is the ONLY information the "
++    "assistant will have, so be exhaustive and precise. Structure your answer with "
++    "these exact sections:\n\n"
++    "OVERVIEW: What the video is and what happens overall, in a few sentences.\n\n"
++    "TIMELINE: A chronological account of distinct scenes, actions, and events, with "
++    "approximate timestamps (e.g. 0:00-0:05) where you can tell.\n\n"
++    "TEXT: Transcribe verbatim any on-screen text, captions, UI copy, code, numbers, "
++    "or labels. Write '(none)' if there is none.\n\n"
++    "NOTABLE DETAILS: Objects, setting, brands, quantities, errors shown, or anything "
++    "likely to be asked about.\n\n"
++    "Do not identify a specific real individual by name unless the name is itself "
++    "visibly printed in the video."
++)
++
++
++async def _analyze_video(data: bytes, filename: str) -> dict:
++    """Video analysis via the internal multimodal model. There is no earlier
++    video-capable model to fall back to, so on failure the upload still
++    succeeds with a clear placeholder instead of hard-failing."""
++    if not omni_vision.is_configured():
++        return {"analysis": "[Demo mode — no NVIDIA_API_KEY configured, so this video was not analyzed.]",
++                "used_vision_model": False}
++    if len(data) > omni_vision.OMNI_VIDEO_MAX_BYTES:
++        mb = omni_vision.OMNI_VIDEO_MAX_BYTES // (1024 * 1024)
++        return {"analysis": f"[This video is larger than the {mb}MB limit for visual analysis, so its contents could not be read.]",
++                "used_vision_model": False}
++    text = await omni_vision.analyze(data, "video", "video/mp4", _VIDEO_PROMPT,
++                                     max_tokens=3072, timeout=150.0, label=filename)
++    if text:
++        return {"analysis": text, "used_vision_model": True}
++    return {"analysis": "[Video analysis unavailable right now. Videos must be MP4 and roughly 2 minutes or shorter.]",
++            "used_vision_model": False}
++
++
+ # Nemotron Parse's required task prompt. Per NVIDIA's own NIM docs this model
+ # accepts ONLY an image plus this exact kind of control-token string as the
+ # text turn — no system prompt, no extra instructions, no conversation, no
+@@ -615,6 +674,12 @@ async def process_upload(filename: str, data: bytes, content_type: str, session:
+             raw_pieces = [(None, content)]
+             record["summary"] = _short_summary(analysis["analysis"])
+ 
++        elif kind == "video":
++            analysis = await _analyze_video(data, filename)
++            record["used_vision_model"] = analysis["used_vision_model"]
++            raw_pieces = [(None, analysis["analysis"])]
++            record["summary"] = _short_summary(analysis["analysis"])
++
+         elif kind == "pdf":
+             pages = await _extract_pdf(data)
+             raw_pieces = pages
+@@ -742,6 +807,9 @@ async def retrieve(session: dict, query: str, top_k: int = TOP_K_DEFAULT,
+     return [{"score": round(float(score), 4), **{k: v for k, v in c.items() if k != "vector"}} for score, c in top]
+ 
+ 
++_KIND_TAGS = {"image": " (image analysis)", "video": " (video analysis)"}
++
++
+ def format_context(chunks: List[dict], max_chars_per_chunk: int = MAX_CONTEXT_CHARS_PER_CHUNK) -> str:
+     if not chunks:
+         return ""
+@@ -751,7 +819,7 @@ def format_context(chunks: List[dict], max_chars_per_chunk: int = MAX_CONTEXT_CH
+         text = c["text"]
+         if len(text) > max_chars_per_chunk:
+             text = text[:max_chars_per_chunk].rstrip() + "…"
+-        kind_tag = " (image analysis)" if c.get("kind") == "image" else ""
++        kind_tag = _KIND_TAGS.get(c.get("kind"), "")
+         blocks.append(f"[FILE: {c['filename']}{loc}{kind_tag} — relevance {c['score']:.2f}]\n{text}")
+     return "\n\n---\n\n".join(blocks)
+ 
+@@ -777,11 +845,59 @@ def get_all_text_for_files(session: dict, file_ids: List[str], max_chars_per_fil
+         text = "\n\n".join(c["text"] for c in cs)
+         if len(text) > max_chars_per_file:
+             text = text[:max_chars_per_file].rstrip() + "…"
+-        kind_tag = " (image analysis)" if cs[0].get("kind") == "image" else ""
++        kind_tag = _KIND_TAGS.get(cs[0].get("kind"), "")
+         blocks.append(f"[FILE: {cs[0]['filename']}{kind_tag}]\n{text}")
+     return "\n\n---\n\n".join(blocks)
+ 
+ 
++async def _focused_media_context(session: dict, query: str, attachment_ids: List[str]) -> str:
++    """Re-examine image/video attached to THIS turn with the user's actual
++    question, using the internal multimodal model. Complements the generic
++    upload-time analysis (which cannot know what will be asked). Returns ""
++    if disabled, unconfigured, or the model fails — the caller then simply
++    relies on the upload-time analysis."""
++    query = (query or "").strip()
++    if not (OMNI_QUERY_TIME and query and attachment_ids and omni_vision.is_configured()):
++        return ""
++    files = session.get("rag_files") or {}
++    targets = []
++    for fid in attachment_ids:
++        rec = files.get(fid)
++        if rec and rec.get("kind") in ("image", "video") and rec.get("status") != "error" \
++                and isinstance(rec.get("_content"), (bytes, bytearray)):
++            targets.append(rec)
++    targets = targets[:OMNI_QUERY_MAX_FILES]
++    if not targets:
++        return ""
++
++    async def one(rec: dict) -> Optional[str]:
++        data = bytes(rec["_content"])
++        if rec["kind"] == "image":
++            data = await asyncio.to_thread(_downscale_image, data)
++            mime = "image/jpeg"
++        else:
++            mime = "video/mp4"
++        prompt = (
++            "A user attached this " + rec["kind"] + " and sent the message below. Look closely at the "
++            + rec["kind"] + " and respond with everything relevant to what they asked: answer their "
++            "question or give the explanation they want, grounded only in what is actually visible. "
++            "Quote any relevant on-screen text exactly. If the message is a general request like "
++            "'explain this' or 'what is this', describe and explain it thoroughly. Do not identify "
++            "real people by name unless a name is visibly printed.\n\nUSER MESSAGE:\n" + query
++        )
++        return await omni_vision.analyze(
++            data, rec["kind"], mime, prompt, thinking=OMNI_QUERY_THINKING,
++            max_tokens=2048, timeout=OMNI_QUERY_TIMEOUT, label=rec.get("filename", ""),
++        )
++
++    results = await asyncio.gather(*(one(r) for r in targets), return_exceptions=True)
++    blocks = []
++    for rec, text in zip(targets, results):
++        if isinstance(text, str) and text.strip():
++            blocks.append(f"[FILE: {rec['filename']} ({rec['kind']} analysis focused on the user's question)]\n{text.strip()}")
++    return "\n\n---\n\n".join(blocks)
++
++
+ async def build_context(session: dict, query: str, attachment_ids: Optional[List[str]] = None,
+                          top_k: int = TOP_K_DEFAULT) -> Tuple[str, List[dict]]:
+     """Convenience wrapper: retrieve + format in one call. Returns
+@@ -800,10 +916,13 @@ async def build_context(session: dict, query: str, attachment_ids: Optional[List
+         direct_text = get_all_text_for_files(session, attachment_ids)
+         other_ids = {c["file_id"] for c in session["rag_chunks"]} - set(attachment_ids)
+         chunks, retrieved_text = [], ""
++        # Run the question-focused media pass concurrently with retrieval.
++        focused_task = asyncio.create_task(_focused_media_context(session, query, attachment_ids))
+         if other_ids:
+             chunks = await retrieve(session, query, top_k=top_k, attachment_ids=list(other_ids))
+             retrieved_text = format_context(chunks)
+-        combined = "\n\n---\n\n".join(x for x in (direct_text, retrieved_text) if x)
++        focused_text = await focused_task
++        combined = "\n\n---\n\n".join(x for x in (focused_text, direct_text, retrieved_text) if x)
+         return combined, chunks
+     chunks = await retrieve(session, query, top_k=top_k)
+     return format_context(chunks), chunks
+diff --git a/test_omni_vision.py b/test_omni_vision.py
+new file mode 100644
+index 0000000..b0d2a0a
+--- /dev/null
++++ b/test_omni_vision.py
+@@ -0,0 +1,195 @@
++import json
++import os
++import pathlib
++import unittest
++from unittest import mock
++
++import httpx
++
++os.environ.setdefault("NVIDIA_API_KEY", "test-key")
++
++import omni_vision
++import rag_engine
++
++OMNI_ID = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
++
++
++def _ok(text, reasoning=None):
++    message = {"content": text}
++    if reasoning:
++        message["reasoning"] = reasoning
++    return {"choices": [{"message": message, "finish_reason": "stop"}]}
++
++
++def _status_error(code):
++    req = httpx.Request("POST", omni_vision.OMNI_URL)
++    return httpx.HTTPStatusError("boom", request=req, response=httpx.Response(code, request=req))
++
++
++class PayloadTests(unittest.TestCase):
++    def test_image_payload_uses_image_url_data_uri(self):
++        part = omni_vision.build_media_part("image", b"abc", "image/jpeg")
++        self.assertEqual(part["type"], "image_url")
++        self.assertTrue(part["image_url"]["url"].startswith("data:image/jpeg;base64,"))
++        payload = omni_vision.build_payload("hi", part, thinking=False, max_tokens=100)
++        self.assertEqual(payload["model"], OMNI_ID)
++        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
++        self.assertFalse(payload["stream"])
++
++    def test_video_payload_uses_video_url_data_uri(self):
++        part = omni_vision.build_media_part("video", b"abc", "video/mp4")
++        self.assertEqual(part["type"], "video_url")
++        self.assertTrue(part["video_url"]["url"].startswith("data:video/mp4;base64,"))
++
++    def test_thinking_payload_sets_budget_not_disable_flag(self):
++        part = omni_vision.build_media_part("image", b"x", "image/jpeg")
++        payload = omni_vision.build_payload("hi", part, thinking=True, max_tokens=9000)
++        self.assertIn("reasoning_budget", payload)
++        self.assertNotIn("chat_template_kwargs", payload)
++
++    def test_plain_payload_has_no_extras(self):
++        part = omni_vision.build_media_part("image", b"x", "image/jpeg")
++        payload = omni_vision.build_payload("hi", part, thinking=False, max_tokens=100, with_extras=False)
++        self.assertNotIn("chat_template_kwargs", payload)
++        self.assertNotIn("reasoning_budget", payload)
++
++
++class ExtractAnswerTests(unittest.TestCase):
++    def test_returns_content_not_reasoning(self):
++        self.assertEqual(omni_vision.extract_answer(_ok("The answer", reasoning="secret chain of thought")), "The answer")
++
++    def test_strips_inline_think_block(self):
++        self.assertEqual(omni_vision.extract_answer(_ok("<think>hmm</think>Final")), "Final")
++
++    def test_unterminated_think_is_not_an_answer(self):
++        self.assertIsNone(omni_vision.extract_answer(_ok("<think>ran out of tokens")))
++
++    def test_empty_content_is_none(self):
++        self.assertIsNone(omni_vision.extract_answer(_ok("")))
++        self.assertIsNone(omni_vision.extract_answer({}))
++
++
++class AnalyzeTests(unittest.IsolatedAsyncioTestCase):
++    async def test_success_returns_text(self):
++        with mock.patch.object(omni_vision, "_post", new=mock.AsyncMock(return_value=_ok("a cat"))) as post:
++            out = await omni_vision.analyze(b"img", "image", "image/jpeg", "describe")
++        self.assertEqual(out, "a cat")
++        sent = post.await_args.args[0]
++        self.assertEqual(sent["messages"][0]["content"][0]["type"], "image_url")
++
++    async def test_retries_without_extras_on_422(self):
++        post = mock.AsyncMock(side_effect=[_status_error(422), _ok("ok")])
++        with mock.patch.object(omni_vision, "_post", new=post):
++            out = await omni_vision.analyze(b"img", "image", "image/jpeg", "describe")
++        self.assertEqual(out, "ok")
++        self.assertEqual(post.await_count, 2)
++        self.assertIn("chat_template_kwargs", post.await_args_list[0].args[0])
++        self.assertNotIn("chat_template_kwargs", post.await_args_list[1].args[0])
++
++    async def test_other_http_errors_return_none(self):
++        with mock.patch.object(omni_vision, "_post", new=mock.AsyncMock(side_effect=_status_error(401))):
++            self.assertIsNone(await omni_vision.analyze(b"img", "image", "image/jpeg", "describe"))
++
++    async def test_unconfigured_returns_none_without_calling(self):
++        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "demo"}), \
++                mock.patch.object(omni_vision, "_post", new=mock.AsyncMock()) as post:
++            self.assertIsNone(await omni_vision.analyze(b"img", "image", "image/jpeg", "describe"))
++        post.assert_not_awaited()
++
++    async def test_oversized_video_skipped(self):
++        with mock.patch.object(omni_vision, "OMNI_VIDEO_MAX_BYTES", 10), \
++                mock.patch.object(omni_vision, "_post", new=mock.AsyncMock()) as post:
++            self.assertIsNone(await omni_vision.analyze(b"x" * 11, "video", "video/mp4", "describe"))
++        post.assert_not_awaited()
++
++
++class RagIntegrationTests(unittest.IsolatedAsyncioTestCase):
++    def test_mp4_is_classified_as_video_and_supported(self):
++        self.assertEqual(rag_engine.classify("clip.mp4", "video/mp4"), "video")
++        self.assertEqual(rag_engine.classify("clip.MP4", ""), "video")
++        self.assertIn(".mp4", rag_engine.ALL_SUPPORTED_EXTS)
++        self.assertEqual(rag_engine.classify("pic.png", "image/png"), "image")
++
++    async def test_image_analysis_prefers_internal_model(self):
++        with mock.patch.object(omni_vision, "analyze", new=mock.AsyncMock(return_value="omni says hi")), \
++                mock.patch.object(rag_engine, "ChatNVIDIA") as legacy:
++            out = await rag_engine._analyze_image(_tiny_png(), "a.png")
++        self.assertEqual(out, {"analysis": "omni says hi", "used_vision_model": True})
++        legacy.assert_not_called()
++
++    async def test_image_analysis_falls_back_to_previous_model(self):
++        fake_llm = mock.Mock()
++        fake_llm.ainvoke = mock.AsyncMock(return_value=mock.Mock(content="legacy says hi"))
++        with mock.patch.object(omni_vision, "analyze", new=mock.AsyncMock(return_value=None)), \
++                mock.patch.object(rag_engine, "ChatNVIDIA", return_value=fake_llm):
++            out = await rag_engine._analyze_image(_tiny_png(), "a.png")
++        self.assertEqual(out["analysis"], "legacy says hi")
++
++    async def test_video_upload_is_indexed_and_response_hides_model(self):
++        session = {}
++        embed = mock.AsyncMock(side_effect=lambda texts: ([[0.1, 0.2]] * len(texts), "test"))
++        with mock.patch.object(omni_vision, "analyze", new=mock.AsyncMock(return_value="OVERVIEW: a dog runs")), \
++                mock.patch.object(rag_engine, "_embed_texts", new=embed):
++            record = rag_engine.create_upload_record("dog.mp4", b"\x00\x00\x00 ftypmp42", "video/mp4", session)
++            await rag_engine.process_upload("dog.mp4", b"\x00\x00\x00 ftypmp42", "video/mp4", session, record=record)
++        self.assertEqual(record["status"], "ready")
++        self.assertEqual(record["kind"], "video")
++        public = json.dumps(rag_engine.list_files(session)).lower()
++        self.assertNotIn("omni", public)
++        self.assertNotIn("nemotron", public)
++        ctx = rag_engine.get_all_text_for_files(session, [record["id"]])
++        self.assertIn("(video analysis)", ctx)
++        self.assertIn("a dog runs", ctx)
++
++    async def test_build_context_adds_question_focused_answer(self):
++        session = {}
++        embed = mock.AsyncMock(side_effect=lambda texts: ([[0.1, 0.2]] * len(texts), "test"))
++        analyze = mock.AsyncMock(side_effect=["generic upload analysis", "focused answer about the chart"])
++        with mock.patch.object(omni_vision, "analyze", new=analyze), \
++                mock.patch.object(rag_engine, "_parse_document_with_nemotron", new=mock.AsyncMock(return_value=None)), \
++                mock.patch.object(rag_engine, "_embed_texts", new=embed):
++            record = rag_engine.create_upload_record("chart.png", _tiny_png(), "image/png", session)
++            await rag_engine.process_upload("chart.png", _tiny_png(), "image/png", session, record=record)
++            text, _ = await rag_engine.build_context(session, "what does this chart show?", attachment_ids=[record["id"]])
++        self.assertIn("focused answer about the chart", text)
++        self.assertIn("generic upload analysis", text)
++        self.assertLess(text.index("focused answer"), text.index("generic upload analysis"))
++        # The focused call received the user's question.
++        focused_prompt = analyze.await_args_list[-1].args[3]
++        self.assertIn("what does this chart show?", focused_prompt)
++        self.assertNotIn("omni", text.lower())
++        self.assertNotIn("nemotron", text.lower().replace("nemotron parse", ""))
++
++    async def test_query_time_pass_can_be_disabled(self):
++        session = {}
++        embed = mock.AsyncMock(side_effect=lambda texts: ([[0.1, 0.2]] * len(texts), "test"))
++        analyze = mock.AsyncMock(return_value="generic upload analysis")
++        with mock.patch.object(omni_vision, "analyze", new=analyze), \
++                mock.patch.object(rag_engine, "_parse_document_with_nemotron", new=mock.AsyncMock(return_value=None)), \
++                mock.patch.object(rag_engine, "_embed_texts", new=embed), \
++                mock.patch.object(rag_engine, "OMNI_QUERY_TIME", False):
++            record = rag_engine.create_upload_record("chart.png", _tiny_png(), "image/png", session)
++            await rag_engine.process_upload("chart.png", _tiny_png(), "image/png", session, record=record)
++            calls_after_upload = analyze.await_count
++            await rag_engine.build_context(session, "explain", attachment_ids=[record["id"]])
++        self.assertEqual(analyze.await_count, calls_after_upload)
++
++
++class NoFrontendLeakTests(unittest.TestCase):
++    def test_frontend_never_names_the_internal_model(self):
++        html = pathlib.Path(__file__).with_name("frontend").joinpath("index.html").read_text(encoding="utf-8").lower()
++        self.assertNotIn("nano-omni", html)
++        self.assertNotIn("nemotron-3-nano", html)
++        self.assertIn(".mp4", html)  # but video files can be attached
++
++
++def _tiny_png():
++    import io
++    from PIL import Image
++    buf = io.BytesIO()
++    Image.new("RGB", (8, 8), (200, 30, 30)).save(buf, format="PNG")
++    return buf.getvalue()
++
++
++if __name__ == "__main__":
++    unittest.main()
