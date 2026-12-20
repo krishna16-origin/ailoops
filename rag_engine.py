@@ -36,7 +36,6 @@ not just files with plain extractable text.
 import os
 import io
 import re
-import math
 import base64
 import hashlib
 import traceback
@@ -47,10 +46,10 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import numpy as np
 
-from langchain_core.messages import HumanMessage
-from langchain_nvidia_ai_endpoints import ChatNVIDIA, NVIDIAEmbeddings
+from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
 
 import session_store
+import omni_vision
 
 try:
     import pypdf
@@ -81,18 +80,10 @@ EMBED_DIM_FALLBACK = 512                   # dimensionality of the local hash em
 VISION_IMAGE_MAX_DIM = 1600                # downscale before sending to the vision model
 THUMB_MAX_DIM = 360                        # downscale for the small UI thumbnail
 
-NVIDIA_EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nv-embedqa-e5-v5")
-VISION_MODEL = os.getenv("NVIDIA_VISION_MODEL", "meta/llama-3.2-90b-vision-instruct")
-# Nemotron Parse is a separate, purpose-built OCR/document-parsing pass that
-# runs on every image upload ALONGSIDE the general vision analysis above —
-# it is never exposed as a selectable chat model. It exists purely so the
-# text/tables/layout in a screenshot, scan, or photo of a document come
-# through verbatim in the RAG context that gets handed to whichever chat
-# model the user has actually picked (GLM 5.3, Kimi, Gemma, a Nemotron chat
-# model, Poolside, ...) — the extraction happens here, once, in the shared
-# upload pipeline, so it "just works" no matter which model answers.
-PARSE_MODEL = os.getenv("NVIDIA_PARSE_MODEL", "nvidia/nemotron-parse-2.0")
-PARSE_IMAGE_MAX_DIM = 2200                 # OCR needs crisper text than general vision needs
+# nv-embedqa-e5-v5 was retired 2026-08-25; this is NVIDIA's current embedding model.
+NVIDIA_EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nemotron-3-embed-1b")
+# Image and video understanding is handled by a single internal model
+# (see omni_vision.py); no other vision/OCR model is used.
 
 TEXT_EXTS = {".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv", ".json",
              ".yaml", ".yml", ".xml", ".ini", ".cfg", ".toml", ".env"}
@@ -103,8 +94,19 @@ CODE_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".c", ".cpp", ".cc", 
 PDF_EXTS = {".pdf"}
 DOCX_EXTS = {".docx"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif"}
+# The video model accepts MP4 only, so that is all we advertise/accept.
+VIDEO_EXTS = {".mp4"}
 
-ALL_SUPPORTED_EXTS = TEXT_EXTS | CODE_EXTS | PDF_EXTS | DOCX_EXTS | IMAGE_EXTS
+ALL_SUPPORTED_EXTS = TEXT_EXTS | CODE_EXTS | PDF_EXTS | DOCX_EXTS | IMAGE_EXTS | VIDEO_EXTS
+
+# At chat time, media attached to the current turn is re-examined with the
+# user's actual question (in addition to the generic analysis made at upload).
+# Set NVIDIA_OMNI_QUERY_TIME=0 to skip that extra call and use upload-time
+# analysis only.
+OMNI_QUERY_TIME = os.getenv("NVIDIA_OMNI_QUERY_TIME", "1").strip().lower() not in ("0", "false", "no", "off")
+OMNI_QUERY_THINKING = os.getenv("NVIDIA_OMNI_QUERY_THINKING", "0").strip().lower() in ("1", "true", "yes", "on")
+OMNI_QUERY_MAX_FILES = 3                   # media files re-examined per turn
+OMNI_QUERY_TIMEOUT = float(os.getenv("NVIDIA_OMNI_QUERY_TIMEOUT", "75"))
 
 
 def _ext(filename: str) -> str:
@@ -112,10 +114,12 @@ def _ext(filename: str) -> str:
 
 
 def classify(filename: str, content_type: str = "") -> str:
-    """Return 'image' | 'pdf' | 'docx' | 'code' | 'text' | 'unsupported'."""
+    """Return 'image' | 'video' | 'pdf' | 'docx' | 'code' | 'text' | 'unsupported'."""
     ext = _ext(filename)
     if ext in IMAGE_EXTS or (content_type or "").startswith("image/"):
         return "image"
+    if ext in VIDEO_EXTS or (content_type or "").lower() == "video/mp4":
+        return "video"
     if ext in PDF_EXTS:
         return "pdf"
     if ext in DOCX_EXTS:
@@ -279,72 +283,51 @@ async def _analyze_image(data: bytes, filename: str) -> dict:
             note += f" File appears to be a {fmt or 'image'} image, {width}x{height}px."
         return {"analysis": note, "used_vision_model": False}
 
-    try:
-        small = _downscale_image(data)
-        b64 = base64.b64encode(small).decode("utf-8")
-        llm = ChatNVIDIA(model=VISION_MODEL, temperature=0.2, max_completion_tokens=1500, timeout=90)
-        message = HumanMessage(content=[
-            {"type": "text", "text": _VISION_PROMPT},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-        ])
-        result = await llm.ainvoke([message])
-        text = _coerce_text(getattr(result, "content", "") or "").strip()
-        return {"analysis": text or "[Vision model returned no analysis for this image.]", "used_vision_model": True}
-    except Exception as exc:
-        print(f"[rag_engine] Vision analysis failed for {filename}: {exc}")
-        fallback = f"[Vision analysis unavailable right now ({exc.__class__.__name__}).]"
-        if width:
-            fallback += f" File is a {fmt or 'image'} image, {width}x{height}px."
-        return {"analysis": fallback, "used_vision_model": False}
+    small = await asyncio.to_thread(_downscale_image, data)
+    text = await omni_vision.analyze(small, "image", "image/jpeg", _VISION_PROMPT,
+                                     max_tokens=2048, label=filename)
+    if text:
+        return {"analysis": text, "used_vision_model": True}
+    fallback = "[Vision analysis unavailable right now.]"
+    if width:
+        fallback += f" File is a {fmt or 'image'} image, {width}x{height}px."
+    return {"analysis": fallback, "used_vision_model": False}
 
 
-# Nemotron Parse's required task prompt. Per NVIDIA's own NIM docs this model
-# accepts ONLY an image plus this exact kind of control-token string as the
-# text turn — no system prompt, no extra instructions, no conversation, no
-# tool calls, no follow-up questions (all unsupported by the model itself).
-# <predict_bbox><predict_classes><output_markdown> asks for layout-tagged,
-# markdown-formatted text; <predict_no_text_in_pic> lets it cleanly say
-# "no text here" for a photo instead of inventing something.
-_NEMOTRON_PARSE_PROMPT = "<predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
+_VIDEO_PROMPT = (
+    "You are an advanced multimodal video analyst. Produce a thorough, structured "
+    "analysis of this video that a retrieval system will index and an AI assistant "
+    "will later rely on to answer questions about it — it is the ONLY information the "
+    "assistant will have, so be exhaustive and precise. Structure your answer with "
+    "these exact sections:\n\n"
+    "OVERVIEW: What the video is and what happens overall, in a few sentences.\n\n"
+    "TIMELINE: A chronological account of distinct scenes, actions, and events, with "
+    "approximate timestamps (e.g. 0:00-0:05) where you can tell.\n\n"
+    "TEXT: Transcribe verbatim any on-screen text, captions, UI copy, code, numbers, "
+    "or labels. Write '(none)' if there is none.\n\n"
+    "NOTABLE DETAILS: Objects, setting, brands, quantities, errors shown, or anything "
+    "likely to be asked about.\n\n"
+    "Do not identify a specific real individual by name unless the name is itself "
+    "visibly printed in the video."
+)
 
-# Nemotron Parse interleaves its actual output with layout/bbox/class control
-# tokens, e.g. <class_Title>, <bbox>...</bbox> — none of that is documented
-# down to an exact grammar, so rather than parsing it precisely this just
-# strips anything that looks like one of the model's own angle-bracket
-# tokens and collapses the leftover whitespace, keeping only the readable
-# text/markdown content.
-_PARSE_TAG_RE = re.compile(r"<[^>\n]{1,40}>")
 
-
-async def _parse_document_with_nemotron(data: bytes, filename: str) -> Optional[str]:
-    """Best-effort OCR/document-structure extraction via nvidia/nemotron-parse-2.0.
-
-    This is purely additive: it runs next to _analyze_image() (never instead
-    of it) for every image upload, regardless of which chat model the user
-    has selected, and is silently skipped on any failure — a document upload
-    should never fail just because this extra pass didn't come back."""
-    if not os.getenv("NVIDIA_API_KEY") or (os.getenv("NVIDIA_API_KEY") or "").strip().lower() in ("demo", ""):
-        return None
-    try:
-        small = _downscale_image(data, max_dim=PARSE_IMAGE_MAX_DIM, quality=90)
-        b64 = base64.b64encode(small).decode("utf-8")
-        llm = ChatNVIDIA(model=PARSE_MODEL, temperature=0.0, max_completion_tokens=3000, timeout=90)
-        # Single HumanMessage, no system prompt — Nemotron Parse doesn't
-        # support conversational instruction-following, so anything more
-        # than image + task prompt here would be ignored at best.
-        message = HumanMessage(content=[
-            {"type": "text", "text": _NEMOTRON_PARSE_PROMPT},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-        ])
-        result = await llm.ainvoke([message])
-        raw = _coerce_text(getattr(result, "content", "") or "").strip()
-        cleaned = _PARSE_TAG_RE.sub(" ", raw)
-        cleaned = re.sub(r"[ \t]+", " ", cleaned)
-        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-        return cleaned or None
-    except Exception as exc:
-        print(f"[rag_engine] Nemotron Parse extraction failed for {filename}: {exc}")
-        return None
+async def _analyze_video(data: bytes, filename: str) -> dict:
+    """Video analysis via the internal multimodal model. On failure the upload
+    still succeeds with a clear placeholder instead of hard-failing."""
+    if not omni_vision.is_configured():
+        return {"analysis": "[Demo mode — no NVIDIA_API_KEY configured, so this video was not analyzed.]",
+                "used_vision_model": False}
+    if len(data) > omni_vision.OMNI_VIDEO_MAX_BYTES:
+        mb = omni_vision.OMNI_VIDEO_MAX_BYTES // (1024 * 1024)
+        return {"analysis": f"[This video is larger than the {mb}MB limit for visual analysis, so its contents could not be read.]",
+                "used_vision_model": False}
+    text = await omni_vision.analyze(data, "video", "video/mp4", _VIDEO_PROMPT,
+                                     max_tokens=3072, timeout=150.0, label=filename)
+    if text:
+        return {"analysis": text, "used_vision_model": True}
+    return {"analysis": "[Video analysis unavailable right now. Videos must be MP4 and roughly 2 minutes or shorter.]",
+            "used_vision_model": False}
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +391,7 @@ def _get_embedder() -> Optional[NVIDIAEmbeddings]:
     if NVIDIA_EMBED_MODEL in _embedder_cache:
         return _embedder_cache[NVIDIA_EMBED_MODEL]
     try:
-        embedder = NVIDIAEmbeddings(model=NVIDIA_EMBED_MODEL)
+        embedder = NVIDIAEmbeddings(model=NVIDIA_EMBED_MODEL, truncate="END")
         _embedder_cache[NVIDIA_EMBED_MODEL] = embedder
         return embedder
     except Exception as exc:
@@ -446,15 +429,24 @@ async def _embed_texts(texts: List[str]) -> Tuple[List[List[float]], str]:
     return [_local_embed(t) for t in texts], "local"
 
 
-async def _embed_query(query: str, space: str) -> List[float]:
-    if space.startswith("nvidia:"):
+async def _embed_query(query: str, space: str) -> Optional[List[float]]:
+    """Embed the query in the SAME space the stored chunks were embedded in.
+
+    Returns None when that isn't possible (the chunks came from a different
+    embedding model than the current one, e.g. sessions persisted before the
+    model was changed, or the live embedding call failed). The caller then
+    scores that group lexically instead of comparing vectors of different
+    dimensions, which used to crash retrieval entirely."""
+    if space == "local":
+        return _local_embed(query)
+    if space == f"nvidia:{NVIDIA_EMBED_MODEL}":
         embedder = _get_embedder()
         if embedder is not None:
             try:
                 return await asyncio.to_thread(embedder.embed_query, query)
             except Exception as exc:
-                print(f"[rag_engine] NVIDIA query embedding failed, falling back to local: {exc}")
-    return _local_embed(query)
+                print(f"[rag_engine] NVIDIA query embedding failed, using lexical match instead: {exc}")
+    return None
 
 
 def _lexical_overlap(query: str, text: str) -> float:
@@ -546,7 +538,6 @@ def create_upload_record(filename: str, data: bytes, content_type: str, session:
         "error": None,
         "thumbnail": None,
         "used_vision_model": False,
-        "used_document_parser": False,
         "content_type": content_type or "application/octet-stream",
         "_content": data,
     }
@@ -593,26 +584,15 @@ async def process_upload(filename: str, data: bytes, content_type: str, session:
         raw_pieces: List[Tuple[Optional[int], str]] = []  # (page_number, text)
 
         if kind == "image":
-            # General scene/description analysis and the Nemotron Parse OCR/
-            # document-structure pass run concurrently — two independent
-            # NVIDIA vision calls over the same image, combined below. Either
-            # one can fail without affecting the other (see their own
-            # try/except blocks), and neither is ever surfaced as a "model"
-            # the user picks — this is pure backend preprocessing.
-            analysis, parsed_text = await asyncio.gather(
-                _analyze_image(data, filename),
-                _parse_document_with_nemotron(data, filename),
-            )
+            analysis = await _analyze_image(data, filename)
             record["used_vision_model"] = analysis["used_vision_model"]
-            record["used_document_parser"] = bool(parsed_text)
-            content = analysis["analysis"]
-            if parsed_text:
-                content += (
-                    "\n\n---\nDOCUMENT TEXT EXTRACTION (verbatim OCR via NVIDIA Nemotron "
-                    "Parse — trust this over the description above for exact wording, "
-                    "numbers, or table contents):\n" + parsed_text
-                )
-            raw_pieces = [(None, content)]
+            raw_pieces = [(None, analysis["analysis"])]
+            record["summary"] = _short_summary(analysis["analysis"])
+
+        elif kind == "video":
+            analysis = await _analyze_video(data, filename)
+            record["used_vision_model"] = analysis["used_vision_model"]
+            raw_pieces = [(None, analysis["analysis"])]
             record["summary"] = _short_summary(analysis["analysis"])
 
         elif kind == "pdf":
@@ -727,19 +707,35 @@ async def retrieve(session: dict, query: str, top_k: int = TOP_K_DEFAULT,
         group = [c for c in group if c.get("vector") is not None]
         if not group:
             continue
-        qvec = np.array(await _embed_query(query, space), dtype=np.float32)
-        mat = np.array([c["vector"] for c in group], dtype=np.float32)
-        q_norm = float(np.linalg.norm(qvec)) or 1e-9
-        row_norms = np.linalg.norm(mat, axis=1)
-        row_norms[row_norms == 0] = 1e-9
-        sims = (mat @ qvec) / (row_norms * q_norm)
         lex = np.array([_lexical_overlap(query, c["text"]) for c in group], dtype=np.float32)
+        sims = None
+        query_vec = await _embed_query(query, space)
+        if query_vec is not None:
+            try:
+                qvec = np.array(query_vec, dtype=np.float32)
+                mat = np.array([c["vector"] for c in group], dtype=np.float32)
+                # Only compare vectors that live in the same space/dimension.
+                if mat.ndim == 2 and qvec.ndim == 1 and mat.shape[1] == qvec.shape[0]:
+                    q_norm = float(np.linalg.norm(qvec)) or 1e-9
+                    row_norms = np.linalg.norm(mat, axis=1)
+                    row_norms[row_norms == 0] = 1e-9
+                    sims = (mat @ qvec) / (row_norms * q_norm)
+            except Exception as exc:
+                print(f"[rag_engine] Vector scoring failed for space {space!r}, using lexical match: {exc}")
+        if sims is None:
+            # Different/unavailable embedding space: lexical overlap alone still
+            # surfaces the right chunks instead of failing the whole turn.
+            scored.extend(zip(lex.tolist(), group))
+            continue
         hybrid = sims * 0.82 + lex * 0.18
         scored.extend(zip(hybrid.tolist(), group))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     top = scored[:max(1, top_k)]
     return [{"score": round(float(score), 4), **{k: v for k, v in c.items() if k != "vector"}} for score, c in top]
+
+
+_KIND_TAGS = {"image": " (image analysis)", "video": " (video analysis)"}
 
 
 def format_context(chunks: List[dict], max_chars_per_chunk: int = MAX_CONTEXT_CHARS_PER_CHUNK) -> str:
@@ -751,7 +747,7 @@ def format_context(chunks: List[dict], max_chars_per_chunk: int = MAX_CONTEXT_CH
         text = c["text"]
         if len(text) > max_chars_per_chunk:
             text = text[:max_chars_per_chunk].rstrip() + "…"
-        kind_tag = " (image analysis)" if c.get("kind") == "image" else ""
+        kind_tag = _KIND_TAGS.get(c.get("kind"), "")
         blocks.append(f"[FILE: {c['filename']}{loc}{kind_tag} — relevance {c['score']:.2f}]\n{text}")
     return "\n\n---\n\n".join(blocks)
 
@@ -777,8 +773,56 @@ def get_all_text_for_files(session: dict, file_ids: List[str], max_chars_per_fil
         text = "\n\n".join(c["text"] for c in cs)
         if len(text) > max_chars_per_file:
             text = text[:max_chars_per_file].rstrip() + "…"
-        kind_tag = " (image analysis)" if cs[0].get("kind") == "image" else ""
+        kind_tag = _KIND_TAGS.get(cs[0].get("kind"), "")
         blocks.append(f"[FILE: {cs[0]['filename']}{kind_tag}]\n{text}")
+    return "\n\n---\n\n".join(blocks)
+
+
+async def _focused_media_context(session: dict, query: str, attachment_ids: List[str]) -> str:
+    """Re-examine image/video attached to THIS turn with the user's actual
+    question, using the internal multimodal model. Complements the generic
+    upload-time analysis (which cannot know what will be asked). Returns ""
+    if disabled, unconfigured, or the model fails — the caller then simply
+    relies on the upload-time analysis."""
+    query = (query or "").strip()
+    if not (OMNI_QUERY_TIME and query and attachment_ids and omni_vision.is_configured()):
+        return ""
+    files = session.get("rag_files") or {}
+    targets = []
+    for fid in attachment_ids:
+        rec = files.get(fid)
+        if rec and rec.get("kind") in ("image", "video") and rec.get("status") != "error" \
+                and isinstance(rec.get("_content"), (bytes, bytearray)):
+            targets.append(rec)
+    targets = targets[:OMNI_QUERY_MAX_FILES]
+    if not targets:
+        return ""
+
+    async def one(rec: dict) -> Optional[str]:
+        data = bytes(rec["_content"])
+        if rec["kind"] == "image":
+            data = await asyncio.to_thread(_downscale_image, data)
+            mime = "image/jpeg"
+        else:
+            mime = "video/mp4"
+        prompt = (
+            "A user attached this " + rec["kind"] + " and sent the message below. Look closely at the "
+            + rec["kind"] + " and respond with everything relevant to what they asked: answer their "
+            "question or give the explanation they want, grounded only in what is actually visible. "
+            "Quote any relevant on-screen text exactly. If the message is a general request like "
+            "'explain this' or 'what is this', describe and explain it thoroughly. Do not identify "
+            "real people by name unless a name is visibly printed.\n\nUSER MESSAGE:\n" + query
+        )
+        return await omni_vision.analyze(
+            data, rec["kind"], mime, prompt, thinking=OMNI_QUERY_THINKING,
+            max_tokens=2048, timeout=OMNI_QUERY_TIMEOUT, label=rec.get("filename", ""),
+        )
+
+    results = await asyncio.gather(*(one(r) for r in targets), return_exceptions=True)
+    blocks = []
+    for rec, text in zip(targets, results):
+        if isinstance(text, str) and text.strip():
+            blocks.append(f"[FILE: {rec['filename']} ({rec['kind']} analysis focused on the user's question)]\n{text.strip()}")
     return "\n\n---\n\n".join(blocks)
 
 
@@ -800,10 +844,13 @@ async def build_context(session: dict, query: str, attachment_ids: Optional[List
         direct_text = get_all_text_for_files(session, attachment_ids)
         other_ids = {c["file_id"] for c in session["rag_chunks"]} - set(attachment_ids)
         chunks, retrieved_text = [], ""
+        # Run the question-focused media pass concurrently with retrieval.
+        focused_task = asyncio.create_task(_focused_media_context(session, query, attachment_ids))
         if other_ids:
             chunks = await retrieve(session, query, top_k=top_k, attachment_ids=list(other_ids))
             retrieved_text = format_context(chunks)
-        combined = "\n\n---\n\n".join(x for x in (direct_text, retrieved_text) if x)
+        focused_text = await focused_task
+        combined = "\n\n---\n\n".join(x for x in (focused_text, direct_text, retrieved_text) if x)
         return combined, chunks
     chunks = await retrieve(session, query, top_k=top_k)
     return format_context(chunks), chunks
