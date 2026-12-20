@@ -80,8 +80,12 @@ EMBED_DIM_FALLBACK = 512                   # dimensionality of the local hash em
 VISION_IMAGE_MAX_DIM = 1600                # downscale before sending to the vision model
 THUMB_MAX_DIM = 360                        # downscale for the small UI thumbnail
 
-# nv-embedqa-e5-v5 was retired 2026-08-25; this is NVIDIA's current embedding model.
-NVIDIA_EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nemotron-3-embed-1b")
+# No NVIDIA embedding model is configured by default: the hosted ones keep being
+# retired (nv-embedqa-e5-v5 and nemotron-3-embed-1b are gone), so retrieval uses the
+# built-in local embedding unless NVIDIA_EMBED_MODEL is set (comma-separated list;
+# a retired model - 410/404 - is skipped automatically, then local is used).
+NVIDIA_EMBED_MODELS = [m.strip() for m in os.getenv("NVIDIA_EMBED_MODEL", "").split(",") if m.strip()]
+NVIDIA_EMBED_MODEL = NVIDIA_EMBED_MODELS[0] if NVIDIA_EMBED_MODELS else ""
 # Image and video understanding is handled by a single internal model
 # (see omni_vision.py); no other vision/OCR model is used.
 
@@ -384,19 +388,28 @@ _embedder_cache: Dict[str, Optional[NVIDIAEmbeddings]] = {}
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
-def _get_embedder() -> Optional[NVIDIAEmbeddings]:
+_dead_embed_models: set = set()   # models NVIDIA has retired (410/404) this process
+
+
+def _is_permanent_model_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(s in msg for s in ("[410]", "[404]", "end of life", "no longer available"))
+
+
+def _get_embedder(model: Optional[str] = None) -> Optional[NVIDIAEmbeddings]:
     api_key = (os.getenv("NVIDIA_API_KEY") or "").strip()
     if not api_key or api_key.lower() == "demo":
         return None
-    if NVIDIA_EMBED_MODEL in _embedder_cache:
-        return _embedder_cache[NVIDIA_EMBED_MODEL]
+    model = model or NVIDIA_EMBED_MODEL
+    if model in _embedder_cache:
+        return _embedder_cache[model]
     try:
-        embedder = NVIDIAEmbeddings(model=NVIDIA_EMBED_MODEL, truncate="END")
-        _embedder_cache[NVIDIA_EMBED_MODEL] = embedder
+        embedder = NVIDIAEmbeddings(model=model)
+        _embedder_cache[model] = embedder
         return embedder
     except Exception as exc:
-        print(f"[rag_engine] Could not initialize NVIDIAEmbeddings({NVIDIA_EMBED_MODEL}): {exc}")
-        _embedder_cache[NVIDIA_EMBED_MODEL] = None
+        print(f"[rag_engine] Could not initialize NVIDIAEmbeddings({model}): {exc}")
+        _embedder_cache[model] = None
         return None
 
 
@@ -419,33 +432,44 @@ def _local_embed(text: str, dim: int = EMBED_DIM_FALLBACK) -> List[float]:
 
 
 async def _embed_texts(texts: List[str]) -> Tuple[List[List[float]], str]:
-    embedder = _get_embedder()
-    if embedder is not None:
+    for model in NVIDIA_EMBED_MODELS:
+        if model in _dead_embed_models:
+            continue
+        embedder = _get_embedder(model)
+        if embedder is None:
+            continue
         try:
             vectors = await asyncio.to_thread(embedder.embed_documents, texts)
-            return vectors, f"nvidia:{NVIDIA_EMBED_MODEL}"
+            return vectors, f"nvidia:{model}"
         except Exception as exc:
+            if _is_permanent_model_error(exc):
+                _dead_embed_models.add(model)
+                print(f"[rag_engine] Embedding model {model} is retired, trying the next one: {exc}")
+                continue
             print(f"[rag_engine] NVIDIA embedding call failed, falling back to local embeddings: {exc}")
+            break
     return [_local_embed(t) for t in texts], "local"
 
 
 async def _embed_query(query: str, space: str) -> Optional[List[float]]:
     """Embed the query in the SAME space the stored chunks were embedded in.
 
-    Returns None when that isn't possible (the chunks came from a different
-    embedding model than the current one, e.g. sessions persisted before the
-    model was changed, or the live embedding call failed). The caller then
-    scores that group lexically instead of comparing vectors of different
-    dimensions, which used to crash retrieval entirely."""
+    Returns None when that isn't possible (the chunks came from a model that is
+    now retired, or the live embedding call failed). The caller then scores that
+    group lexically instead of comparing vectors of different dimensions."""
     if space == "local":
         return _local_embed(query)
-    if space == f"nvidia:{NVIDIA_EMBED_MODEL}":
-        embedder = _get_embedder()
-        if embedder is not None:
-            try:
-                return await asyncio.to_thread(embedder.embed_query, query)
-            except Exception as exc:
-                print(f"[rag_engine] NVIDIA query embedding failed, using lexical match instead: {exc}")
+    if space.startswith("nvidia:"):
+        model = space[len("nvidia:"):]
+        if model not in _dead_embed_models:
+            embedder = _get_embedder(model)
+            if embedder is not None:
+                try:
+                    return await asyncio.to_thread(embedder.embed_query, query)
+                except Exception as exc:
+                    if _is_permanent_model_error(exc):
+                        _dead_embed_models.add(model)
+                    print(f"[rag_engine] NVIDIA query embedding failed, using lexical match instead: {exc}")
     return None
 
 
