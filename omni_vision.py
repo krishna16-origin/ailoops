@@ -31,6 +31,9 @@ from typing import Any, Dict, Optional
 import httpx
 
 OMNI_MODEL = os.getenv("NVIDIA_OMNI_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+# Optional backup vision models for images, tried in order if the main model fails.
+# Empty by default: only nvidia/nemotron-3-nano-omni-30b-a3b-reasoning is used.
+OMNI_FALLBACK_MODELS = [m.strip() for m in os.getenv("NVIDIA_VISION_FALLBACK_MODELS", "").split(",") if m.strip()]
 OMNI_URL = os.getenv("NVIDIA_OMNI_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
 _NVCF_STATUS_URL = "https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/"
 
@@ -71,9 +74,9 @@ def build_media_part(kind: str, data: bytes, mime: str) -> Dict[str, Any]:
 
 
 def build_payload(prompt: str, media_part: Dict[str, Any], *, thinking: bool, max_tokens: int,
-                  with_extras: bool = True) -> Dict[str, Any]:
+                  with_extras: bool = True, model: Optional[str] = None) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
-        "model": OMNI_MODEL,
+        "model": model or OMNI_MODEL,
         "messages": [{"role": "user", "content": [media_part, {"type": "text", "text": prompt}]}],
         "max_tokens": max_tokens,
         "temperature": 0.6 if thinking else 0.2,
@@ -125,6 +128,9 @@ async def _poll_pending(request_id: str, headers: Dict[str, str], deadline: floa
     return None
 
 
+_RETRY_DELAYS = (2.0, 4.0, 8.0, 12.0)   # seconds between retries on 429/5xx
+
+
 async def _post(payload: Dict[str, Any], timeout: float) -> Optional[Dict[str, Any]]:
     headers = {
         "Authorization": f"Bearer {_api_key()}",
@@ -134,23 +140,42 @@ async def _post(payload: Dict[str, Any], timeout: float) -> Optional[Dict[str, A
     client = _get_client()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    for attempt in range(3):
+    for attempt in range(len(_RETRY_DELAYS) + 1):
         resp = await client.post(OMNI_URL, headers=headers, json=payload, timeout=timeout)
         if resp.status_code == 202:
             req_id = resp.headers.get("NVCF-REQID") or resp.headers.get("nvcf-reqid")
             return await _poll_pending(req_id, headers, deadline) if req_id else None
-        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-            await asyncio.sleep(1.5 * (attempt + 1))
+        if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(_RETRY_DELAYS):
+            # NVIDIA's gateway has transient outages (e.g. a 503 "content safety
+            # screening is temporarily unavailable"); wait them out patiently.
+            await asyncio.sleep(_RETRY_DELAYS[attempt])
             continue
         resp.raise_for_status()
         return resp.json()
     return None
 
 
+async def _ask(model: str, prompt: str, media: Dict[str, Any], *, thinking: bool,
+               max_tokens: int, timeout: float) -> Optional[str]:
+    try:
+        body = await _post(build_payload(prompt, media, thinking=thinking, max_tokens=max_tokens, model=model), timeout)
+    except httpx.HTTPStatusError as exc:
+        # The optional reasoning controls are the only non-standard fields;
+        # if the endpoint rejects them, retry once with a plain request.
+        if exc.response.status_code not in (400, 422):
+            raise
+        body = await _post(
+            build_payload(prompt, media, thinking=thinking, max_tokens=max_tokens, with_extras=False, model=model),
+            timeout,
+        )
+    return extract_answer(body or {})
+
+
 async def analyze(data: bytes, kind: str, mime: str, prompt: str, *, thinking: bool = False,
                   max_tokens: int = 2048, timeout: float = 90.0, label: str = "") -> Optional[str]:
-    """Run the omni model over one image/video. Returns the answer text, or
-    None on any failure (callers fall back). Never raises."""
+    """Run the multimodal model over one image/video. Returns the answer text,
+    or None on any failure (callers fall back). Never raises. Images fall back
+    to the configured backup vision model(s) if the main one fails."""
     if not is_configured():
         return None
     if kind == "video" and len(data) > OMNI_VIDEO_MAX_BYTES:
@@ -161,25 +186,23 @@ async def analyze(data: bytes, kind: str, mime: str, prompt: str, *, thinking: b
         # Leave room for the answer after the reasoning budget is spent.
         max_tokens = max(max_tokens, int(os.getenv("NVIDIA_OMNI_REASONING_BUDGET", "4096")) + 2048)
     media = build_media_part(kind, data, mime)
-    try:
+    models = [OMNI_MODEL]
+    if kind != "video":
+        models += [m for m in OMNI_FALLBACK_MODELS if m != OMNI_MODEL]
+    for model in models:
         try:
-            body = await _post(build_payload(prompt, media, thinking=thinking, max_tokens=max_tokens), timeout)
-        except httpx.HTTPStatusError as exc:
-            # The optional reasoning controls are the only non-standard fields;
-            # if the endpoint rejects them, retry once with a plain request.
-            if exc.response.status_code in (400, 422):
-                body = await _post(
-                    build_payload(prompt, media, thinking=thinking, max_tokens=max_tokens, with_extras=False),
-                    timeout,
-                )
-            else:
-                raise
-        return extract_answer(body or {})
-    except Exception as exc:
-        detail = ""
-        if isinstance(exc, httpx.HTTPStatusError):
-            # NVIDIA explains the failure (no access to model, bad payload,
-            # rate limit) in the response body, which str(exc) omits.
-            detail = f" | HTTP {exc.response.status_code}: {exc.response.text[:500]}"
-        print(f"[omni_vision] analysis failed for {label or kind}: {exc.__class__.__name__}: {exc}{detail}")
-        return None
+            text = await _ask(model, prompt, media, thinking=thinking, max_tokens=max_tokens, timeout=timeout)
+            if text:
+                return text
+            print(f"[omni_vision] {model} returned no usable answer for {label or kind}.")
+        except Exception as exc:
+            detail = ""
+            if isinstance(exc, httpx.HTTPStatusError):
+                # NVIDIA explains the failure (no access to model, bad payload,
+                # rate limit) in the response body, which str(exc) omits.
+                detail = f" | HTTP {exc.response.status_code}: {exc.response.text[:500]}"
+                if exc.response.status_code in (401, 403):
+                    print(f"[omni_vision] analysis failed for {label or kind}: {exc.__class__.__name__}: {exc}{detail}")
+                    return None  # a bad key fails identically on every model
+            print(f"[omni_vision] analysis failed for {label or kind} with {model}: {exc.__class__.__name__}: {exc}{detail}")
+    return None
