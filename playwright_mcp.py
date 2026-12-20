@@ -20,7 +20,6 @@ from urllib.parse import urlparse
 from playwright.async_api import BrowserContext, Error as PlaywrightError, Page, async_playwright
 
 MAX_TEXT = 24_000
-MAX_ITEMS = 200
 
 TOOLS = [
     "browser_status", "browser_open", "browser_navigate", "browser_search",
@@ -320,10 +319,6 @@ class BrowserManager:
                 return {"recording": False, "action": "stopped", "path": str(target), "filename": target.name, "url": page.url}
             raise ValueError("browser_record action must be start or stop")
         raise ValueError(f"Unknown Playwright tool: {tool}")
-
-    @staticmethod
-    def _quote(text: str) -> str:
-        return '"' + text.replace('"', '\\"') + '"'
 
     async def _page_info(self, page: Page, open_in_new_tab: bool = False, **extra: Any) -> dict:
         return {"url": page.url, "title": await page.title(), "tab_index": page.context.pages.index(page),
