@@ -125,11 +125,6 @@ def delete_server(server_id: str) -> bool:
     return _servers.pop(server_id, None) is not None
 
 
-def _enabled_ids(selected: Optional[list[str]]) -> list[str]:
-    if selected is None: return [x["id"] for x in list_servers() if x.get("enabled")]
-    return [sid for sid in selected if _server(sid).get("enabled") or sid in selected]
-
-
 def _public_url(url: str) -> None:
     parsed = httpx.URL(url)
     if parsed.scheme not in ("http", "https") or parsed.host in {"localhost", "127.0.0.1", "::1"}:
