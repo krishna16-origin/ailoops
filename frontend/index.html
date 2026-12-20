@@ -1721,7 +1721,7 @@
                 </div>
                 <div class="attachment-chips" id="attachmentChips" hidden></div>
                 <textarea id="userInput" rows="1" placeholder="Describe your objective..." oninput="autoResize(this)" onkeydown="handleEnter(event)"></textarea>
-                <input type="file" id="fileAttachInput" multiple hidden accept=".pdf,.docx,.txt,.md,.markdown,.rst,.log,.csv,.tsv,.json,.yaml,.yml,.xml,.ini,.cfg,.toml,.py,.js,.jsx,.ts,.tsx,.java,.c,.cpp,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sql,.sh,.bash,.html,.css,.scss,.vue,.svelte,.png,.jpg,.jpeg,.gif,.webp,.bmp" onchange="handleFileInputChange(event)">
+                <input type="file" id="fileAttachInput" multiple hidden accept=".pdf,.docx,.txt,.md,.markdown,.rst,.log,.csv,.tsv,.json,.yaml,.yml,.xml,.ini,.cfg,.toml,.py,.js,.jsx,.ts,.tsx,.java,.c,.cpp,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sql,.sh,.bash,.html,.css,.scss,.vue,.svelte,.png,.jpg,.jpeg,.gif,.webp,.bmp,.mp4" onchange="handleFileInputChange(event)">
                 <div class="composer-toolbar">
                     <div class="composer-toolbar-left">
                     <div class="attach-menu" id="attachMenu">
@@ -3829,6 +3829,7 @@
         function guessKindClient(file) {
             const type = (file.type || '').toLowerCase();
             if (type.startsWith('image/')) return 'image';
+            if (type.startsWith('video/') || /\.mp4$/i.test(file.name || '')) return 'video';
             if (type === 'application/pdf') return 'pdf';
             if (type.includes('word') || /\.docx?$/i.test(file.name || '')) return 'docx';
             return 'text';
@@ -3838,6 +3839,7 @@
             if (kind === 'pdf') return '📄';
             if (kind === 'docx') return '📝';
             if (kind === 'image') return '🖼️';
+            if (kind === 'video') return '🎬';
             return '📎';
         }
 
