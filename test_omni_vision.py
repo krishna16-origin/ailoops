@@ -124,8 +124,16 @@ class RagIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unavailable", out["analysis"])
         self.assertIn("8x8px", out["analysis"])
 
-    def test_embedding_default_is_not_a_retired_model(self):
-        self.assertEqual(rag_engine.NVIDIA_EMBED_MODEL, "nvidia/nemotron-3-embed-1b")
+    def test_only_the_omni_model_is_configured_by_default(self):
+        self.assertEqual(omni_vision.OMNI_MODEL, OMNI_ID)
+        self.assertEqual(omni_vision.OMNI_FALLBACK_MODELS, [])
+        self.assertEqual(rag_engine.NVIDIA_EMBED_MODELS, [])  # local embeddings unless configured
+
+    def test_no_3_5_models_in_source(self):
+        for mod in (rag_engine, omni_vision):
+            src = pathlib.Path(mod.__file__).read_text(encoding="utf-8").lower()
+            self.assertNotIn("3.5", src)
+            self.assertNotIn("nemotron-3-embed-1b", src.replace("nemotron-3-embed-1b are gone", ""))
 
     def test_retired_models_are_gone_from_source(self):
         src = pathlib.Path(rag_engine.__file__).read_text(encoding="utf-8").lower()
@@ -182,6 +190,89 @@ class RagIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(analyze.await_count, calls_after_upload)
 
 
+class FallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_image_falls_back_to_backup_model_after_503(self):
+        models_called = []
+
+        async def fake_post(payload, timeout):
+            models_called.append(payload["model"])
+            if payload["model"] == OMNI_ID:
+                raise _status_error(503)
+            return _ok("from backup")
+
+        with mock.patch.object(omni_vision, "_post", new=fake_post), \
+                mock.patch.object(omni_vision, "OMNI_FALLBACK_MODELS", ["backup/model"]):
+            out = await omni_vision.analyze(b"img", "image", "image/jpeg", "describe")
+        self.assertEqual(out, "from backup")
+        self.assertEqual(models_called[0], OMNI_ID)
+        self.assertNotEqual(models_called[-1], OMNI_ID)
+
+    async def test_bad_key_does_not_try_backup_models(self):
+        post = mock.AsyncMock(side_effect=_status_error(401))
+        with mock.patch.object(omni_vision, "_post", new=post):
+            self.assertIsNone(await omni_vision.analyze(b"img", "image", "image/jpeg", "describe"))
+        self.assertEqual(post.await_count, 1)
+
+    async def test_video_never_uses_image_backup_models(self):
+        post = mock.AsyncMock(side_effect=_status_error(503))
+        with mock.patch.object(omni_vision, "_post", new=post):
+            self.assertIsNone(await omni_vision.analyze(b"vid", "video", "video/mp4", "describe"))
+        self.assertEqual({c.args[0]["model"] for c in post.await_args_list}, {OMNI_ID})
+
+    async def test_post_retries_transient_503_then_succeeds(self):
+        resp_503 = httpx.Response(503, request=httpx.Request("POST", omni_vision.OMNI_URL), json={"error": {"message": "x"}})
+        resp_ok = httpx.Response(200, request=httpx.Request("POST", omni_vision.OMNI_URL), json=_ok("fine"))
+        client = mock.MagicMock()
+        client.post = mock.AsyncMock(side_effect=[resp_503, resp_503, resp_ok])
+        with mock.patch.object(omni_vision, "_get_client", return_value=client), \
+                mock.patch.object(omni_vision, "_RETRY_DELAYS", (0.0, 0.0, 0.0, 0.0)):
+            body = await omni_vision._post({"model": "m"}, 5.0)
+        self.assertEqual(omni_vision.extract_answer(body), "fine")
+        self.assertEqual(client.post.await_count, 3)
+
+
+class EmbeddingFallbackTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        rag_engine._dead_embed_models.clear()
+
+    def tearDown(self):
+        rag_engine._dead_embed_models.clear()
+
+    def _embedder(self, error=None, dim=4):
+        e = mock.MagicMock()
+        if error:
+            e.embed_documents.side_effect = error
+        else:
+            e.embed_documents.side_effect = lambda texts: [[0.1] * dim for _ in texts]
+        return e
+
+    async def test_retired_model_is_skipped_and_next_model_used(self):
+        gone = Exception("[410] Gone\nThe model has reached its end of life")
+        embedders = {"m1": self._embedder(gone), "m2": self._embedder(dim=7)}
+        with mock.patch.object(rag_engine, "NVIDIA_EMBED_MODELS", ["m1", "m2"]), \
+                mock.patch.object(rag_engine, "_get_embedder", side_effect=lambda m=None: embedders[m]):
+            vecs, space = await rag_engine._embed_texts(["a", "b"])
+            self.assertEqual(space, "nvidia:m2")
+            self.assertEqual(len(vecs[0]), 7)
+            self.assertIn("m1", rag_engine._dead_embed_models)
+            await rag_engine._embed_texts(["c"])
+        self.assertEqual(embedders["m1"].embed_documents.call_count, 1)  # never retried once retired
+
+    async def test_all_models_retired_uses_local_embeddings(self):
+        gone = Exception("[410] Gone")
+        with mock.patch.object(rag_engine, "NVIDIA_EMBED_MODELS", ["m1"]), \
+                mock.patch.object(rag_engine, "_get_embedder", return_value=self._embedder(gone)):
+            _, space = await rag_engine._embed_texts(["a"])
+        self.assertEqual(space, "local")
+
+    async def test_transient_error_falls_back_to_local_without_marking_dead(self):
+        with mock.patch.object(rag_engine, "NVIDIA_EMBED_MODELS", ["m1", "m2"]), \
+                mock.patch.object(rag_engine, "_get_embedder", return_value=self._embedder(Exception("[503] busy"))):
+            _, space = await rag_engine._embed_texts(["a"])
+        self.assertEqual(space, "local")
+        self.assertEqual(rag_engine._dead_embed_models, set())
+
+
 class RetrievalRobustnessTests(unittest.IsolatedAsyncioTestCase):
     def _session(self, space, vector):
         return {"rag_chunks": [{
@@ -192,6 +283,8 @@ class RetrievalRobustnessTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_embedding_space_does_not_crash_and_falls_back_to_lexical(self):
         # Chunk embedded by a retired model (different dimension) must not break retrieval.
         session = self._session("nvidia:nvidia/nv-embedqa-e5-v5", [0.1] * 1024)
+        rag_engine._dead_embed_models.add("nvidia/nv-embedqa-e5-v5")
+        self.addCleanup(rag_engine._dead_embed_models.discard, "nvidia/nv-embedqa-e5-v5")
         out = await rag_engine.retrieve(session, "what is the invoice total")
         self.assertEqual(len(out), 1)
         self.assertGreater(out[0]["score"], 0)
